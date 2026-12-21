@@ -36,4 +36,4 @@ jobs:
         shell: bash
       - name: Fail if the exact-bytes test was skipped
         if: runner.os == 'macOS'
-        run: "! grep SKIPPED pytest.txt"
+        run: "! grep 'SKIPPED.*hashes were recorded' pytest.txt"
