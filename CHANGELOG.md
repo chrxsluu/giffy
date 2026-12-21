@@ -1,6 +1,10 @@
 # Changelog
 
-giffy uses MAJOR.MINOR.PATCH version numbers. Each release is a git tag `vX.Y.Z` on `main`, cut with `tools/release.sh`.
+What changed in each release of giffy. The section for a version becomes its GitHub release notes.
+
+Every line starts with its type: `feat:` new behaviour, `bugfix:` something that was broken now works, `perf:` faster or smaller GIFs, `deps:` dependency updates, `docs:` documentation, `chore:` housekeeping, tests and build changes, `security:` security fixes. The release stops if a line in the version's section doesn't.
+
+Versions are MAJOR.MINOR.PATCH:
 
 - **MAJOR:** a change that can break callers, such as a renamed or removed argument or a different default.
 - **MINOR:** something new, or a change to the GIFs giffy makes from the same photos and options. Existing calls keep working.
@@ -8,16 +12,24 @@ giffy uses MAJOR.MINOR.PATCH version numbers. Each release is a git tag `vX.Y.Z`
 
 While the version starts with 0, a MINOR bump may also break callers. The notes say so when it does.
 
-## v0.1.1 (2026-11-15)
+## [Unreleased]
 
-- The repo is public, so installing needs no GitHub login.
-- Versions and this changelog: every release is a `vX.Y.Z` tag, so a `pip install` of a project that pins giffy picks up the new release.
+- docs: `encode_shot` now describes `lossy` correctly: how much further from its true colour a pixel may go to make the file smaller.
+- chore: every pull request is tested on Linux and macOS, with the oldest and the newest supported Pillow.
+- chore: releases start from a **Run workflow** button on GitHub, which creates the version tag and the release. `tools/release.sh` is gone.
 
-## v0.1.0 (2026-11-04)
+## [0.1.1] - 2026-11-15
 
-First version, as used by shimmy.
+- docs: the repo is public, so installing needs no GitHub login.
+- chore: every release is a `vX.Y.Z` tag, so a project that pins giffy moves to a new release by changing the tag.
 
-- Encoder: shared Wu palette, serpentine dither with lossy LZW, frames that repeat are encoded once, deterministic for any thread count.
-- Three modes: `normal`, `loop` and `shimmy` (the default: loop, lined up on the centre, lighting evened between lenses).
-- `encode_shot` returns the alignment, so the full-size GIF can reuse the preview's.
-- Photos over 50 MP are rejected from their header, before decoding.
+## [0.1.0] - 2026-11-04
+
+- feat: the first version, as used by shimmy: a shared Wu palette, Floyd–Steinberg dither with lossy LZW, repeated frames encoded once, and the same bytes for any thread count.
+- feat: three modes: `normal`, `loop` and `shimmy` (the default: loop, lined up on the centre, lighting evened between lenses).
+- feat: `encode_shot` returns the alignment, so the full-size GIF can reuse the preview's.
+- security: photos over 50 MP are rejected from their header, before decoding.
+
+[Unreleased]: https://github.com/chrxsluu/giffy/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/chrxsluu/giffy/compare/v0.1.0...v0.1.1
+[0.1.0]: https://github.com/chrxsluu/giffy/releases/tag/v0.1.0
