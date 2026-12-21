@@ -126,7 +126,7 @@ Pillow decodes the JPEGs with libjpeg-turbo, in parallel, and does the resizing 
 uv run pytest
 ```
 
-There are 105 tests. Every stream is decoded by three independent decoders that must agree: Pillow, ffmpeg (when installed) and a plain-Python reference (`tests/refdec.py`).
+Every stream is decoded by three independent decoders that must agree: Pillow, ffmpeg (when installed) and a plain-Python reference (`tests/refdec.py`).
 
 What they cover:
 - **The encoder:** sizes from 1×1 to 25 MP, every LZW code size, lossless small palettes, lossy colour fidelity, EXIF orientation, resizing, thread-count determinism, bad arguments and randomised shots.
@@ -134,7 +134,9 @@ What they cover:
 - **Lighting:** known lens colour differences are removed without changing the overall look.
 - **Modes:** normal plays once in order, and loop is byte-for-byte giffy's output from before alignment existed.
 
-The suite also passes under AddressSanitizer and UBSan (clang on macOS, gcc on Linux), and on Python 3.11 with Pillow 9.4 (Raspberry Pi OS Bookworm's versions).
+GitHub Actions runs the suite on every pull request: Linux with Python 3.11 and Pillow 9.4, Linux with the newest Pillow, and macOS with Pillow 13.0.0, where the exact output bytes are checked too.
+
+The suite also passes under AddressSanitizer and UBSan (clang on macOS, gcc on Linux). Python 3.11 with Pillow 9.4 is what Raspberry Pi OS Bookworm ships.
 
 ## Layout
 
