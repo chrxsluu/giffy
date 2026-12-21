@@ -31,4 +31,8 @@ jobs:
       - if: runner.os == 'macOS'
         run: brew install ffmpeg
       - run: pip install "${{ matrix.pillow }}" pytest .
-      - run: python -m pytest -q
+      - run: python -m pytest -q -rs | tee pytest.txt
+        shell: bash
+      - name: Fail if the exact-bytes test was skipped
+        if: runner.os == 'macOS'
+        run: "! grep SKIPPED pytest.txt"
