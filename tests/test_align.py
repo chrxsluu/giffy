@@ -398,9 +398,10 @@ def test_moved_point_holds_at_full_size():
     assert near(refine(frames, al), [(30 * (i - 1), 0) for i in range(4)])
 
 
-def test_tap_in_the_corner_is_right_or_unaligned():
+@pytest.mark.parametrize("corner", [(0.0, 0.0), (0.99, 0.01), (1.0, 1.0)])
+def test_tap_in_a_corner_is_right_or_unaligned(corner):
     frames = parallax(4, 20, 4)
-    al = find(frames, (1.0, 1.0))
+    al = find(frames, corner)
     assert al.status == "none" or near(refine(frames, al), [(4 * (i - 1), 0) for i in range(4)]), al
 
 

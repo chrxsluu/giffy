@@ -126,9 +126,9 @@ def encode_shot(images: Sequence[Source], width: int | None = None, delay_ms: in
     (order, align, even) override what the mode would pick.
     width: None keeps the photos' size; else the finished GIF is this many px wide.
     order: playback order as frame indexes; None = the mode's (1-2-3-4, or 1-2-3-4-3-2).
-    lossy: how far (RGB distance) a pixel may stray from its nearest colour to
-    make the file smaller; 0 = best quality (shots with <= `colors` colours are
-    always stored exactly).
+    lossy: to make the file smaller, a pixel may take a palette colour up to this
+    much further from its true colour (RGB distance) than the nearest one is;
+    0 = best quality. Shots with <= `colors` colours are always stored exactly.
     align: the point to hold still, (x, y) as fractions of the middle frame or
     (x, y, frame) for a point seen in another frame; an Alignment from an
     earlier call (e.g. the preview) to reuse; or None to leave frames as shot.
@@ -214,7 +214,7 @@ def encode_shot(images: Sequence[Source], width: int | None = None, delay_ms: in
             raise ValueError(f"{w}x{h} is too big for a GIF (max 65535 a side)")
         pal, exact = _giffy.palette([px for _, px in loaded.values()], w, h, colors)
         bits = max(1, (len(pal) // 3 - 1).bit_length())  # global colour table holds 2**bits colours
-        lut = bytearray(b"\xff\xff") * _giffy.LUT_SIZE  
+        lut = bytearray(b"\xff\xff") * _giffy.LUT_SIZE
 
         def frame(i):
             px = loaded[i][1]

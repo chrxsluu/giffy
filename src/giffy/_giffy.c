@@ -691,7 +691,8 @@ static PyMethodDef methods[] = {
      "palette(frames, w, h, k) -> (rgb bytes, exact). One shared palette of <= k colours."},
     {"encode", py_encode, METH_VARARGS,
      "encode(rgb, w, h, palette, lut, min_code_size, lossy, strength) -> GIF image data.\n"
-     "Dithers (error x strength/16) and LZW-encodes in one pass; lossy > 0 trades error for size."},
+     "Dithers (error x strength/16) and LZW-encodes in one pass; lossy > 0 trades error for size.\n"
+     "lut: LUT_SIZE uint16 slots, shared by the frames of one palette; start each palette with all 0xFFFF (empty)."},
     {"remap", py_remap, METH_VARARGS,
      "remap(rgb, w, h, palette) -> index bytes, for a palette holding every colour (else nearest)."},
     {"match", py_match, METH_VARARGS,

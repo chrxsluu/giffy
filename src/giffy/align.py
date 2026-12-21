@@ -166,14 +166,14 @@ def _match_near(a: Image.Image, b: Image.Image, x: int, y: int, p: int, dx0: int
     w, h = a.size
     ml = min(x // k, math.ceil((x - (x + min(0, dx0) - (r + 1) * k)) / k))
     mt = min(y // k, math.ceil((y - (y + min(0, dy0) - (r + 1) * k)) / k))
-    left, top = x - ml * k, y - mt * k
+    grid_left, grid_top = x - ml * k, y - mt * k
     right = min(w, x + max(0, dx0) + (r + 1) * k + p)
     bottom = min(h, y + max(0, dy0) + (r + 1) * k + p)
-    right, bottom = left + (right - left) // k * k, top + (bottom - top) // k * k
+    right, bottom = grid_left + (right - grid_left) // k * k, grid_top + (bottom - grid_top) // k * k
     pk = p // k
-    if pk < 2 or (right - left) // k < ml + pk or (bottom - top) // k < mt + pk:
+    if pk < 2 or (right - grid_left) // k < ml + pk or (bottom - grid_top) // k < mt + pk:
         return None
-    box = (left, top, right, bottom)
+    box = (grid_left, grid_top, right, bottom)
     ra, rb = a.crop(box).convert("L"), b.crop(box).convert("L")
     if k > 1:
         ra, rb = ra.reduce(k), rb.reduce(k)

@@ -62,6 +62,11 @@ def test_normal_mode_plays_once_in_order(tmp_path):
         assert ffmpeg_rgb(p) == frames
 
 
+def test_normal_mode_plays_a_single_photo_once(tmp_path):
+    _, n, loop, _, _ = gif_info(encode([parallax(1, 0, 0)[0]], mode="normal"), tmp_path)
+    assert n == 1 and loop is None
+
+
 def test_shimmy_mode_aligns_and_loops(tmp_path):
     shot = encode_shot(parallax(4, 20, 4), mode="shimmy")
     size, n, loop, _, _ = gif_info(shot.gif, tmp_path)
