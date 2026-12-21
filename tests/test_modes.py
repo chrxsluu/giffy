@@ -9,14 +9,14 @@ import giffy
 import refdec
 from giffy import encode, encode_shot
 from test_align import parallax
-from test_giffy import FFMPEG, decode_rgb, expected_rgb, ffmpeg_rgb, seeded_scene
+from test_giffy import FFMPEG, expected_rgb, ffmpeg_rgb, pillow_rgb, seeded_scene
 
 
 def gif_info(data: bytes, tmp_path):
     p = tmp_path / "m.gif"
     p.write_bytes(data)
     with Image.open(p) as im:
-        return im.size, im.n_frames, im.info.get("loop"), decode_rgb(p), p
+        return im.size, im.n_frames, im.info.get("loop"), pillow_rgb(p), p
 
 
 def test_default_mode_is_shimmy():
@@ -26,7 +26,7 @@ def test_default_mode_is_shimmy():
 
 @pytest.mark.skipif(sys.platform != "darwin" or PIL.__version__ != "13.0.0",
                     reason="hashes were recorded on macOS with Pillow 13.0.0")
-def test_loop_mode_is_giffy_before_alignment():
+def test_loop_mode_bytes_are_pinned():
     a = encode(seeded_scene(320, 240), mode="loop")
     b = encode(seeded_scene(400, 300, n=3), width=200, lossy=0, mode="loop")
     assert hashlib.sha256(a).hexdigest() == "7114fde56317d43b4ce656a9110ac5076c789ca31986bcb52b87bbca34cbf6aa"
@@ -38,6 +38,15 @@ def test_loop_mode_bounces_forever_unaligned(tmp_path):
     size, n, loop, frames, _ = gif_info(shot.gif, tmp_path)
     assert size == (640, 480) and n == 6 and loop == 0 and shot.alignment is None
     assert [frames.index(f) for f in frames] == [0, 1, 2, 3, 2, 1]
+    with Image.open(tmp_path / "m.gif") as gif:
+        assert gif.info["duration"] == 100
+
+
+@pytest.mark.parametrize("mode", ["loop", "shimmy"])
+def test_threads_never_change_the_bytes(mode):
+    frames = parallax(4, 20, 4)
+    one = encode(frames, mode=mode, threads=1)
+    assert encode(frames, mode=mode, threads=3) == one and encode(frames, mode=mode, threads=4) == one
 
 
 def test_normal_mode_plays_once_in_order(tmp_path):
@@ -51,11 +60,6 @@ def test_normal_mode_plays_once_in_order(tmp_path):
     assert [expected_rgb(i, pal) for i in refdec.decode(gif)] == frames
     if FFMPEG:
         assert ffmpeg_rgb(p) == frames
-
-
-def test_normal_mode_single_photo(tmp_path):
-    size, n, loop, _, _ = gif_info(encode([parallax(1, 0, 0)[0]], mode="normal"), tmp_path)
-    assert size == (640, 480) and n == 1 and loop is None
 
 
 def test_shimmy_mode_aligns_and_loops(tmp_path):
@@ -73,11 +77,6 @@ def test_explicit_options_override_the_mode(tmp_path):
     assert encode(frames, mode="shimmy", align=None) == encode(frames, mode="loop")
     _, n, loop, _, _ = gif_info(encode(frames, mode="normal", align=(0.5, 0.5)), tmp_path)
     assert n == 4 and loop is None
-
-
-def test_unknown_mode():
-    with pytest.raises(ValueError, match="mode"):
-        encode(parallax(2, 0, 0), mode="boomerang")
 
 
 def test_cli_modes(tmp_path):

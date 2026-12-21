@@ -20,7 +20,7 @@ def order_for(mode, n):
     return list(range(n)) if mode == "normal" else giffy.wiggle_order(n)
 
 
-def load(paths, width):  # what a Pillow user does: open, upright, resize (draft decode like tuned Pillow)
+def load_with_pillow(paths, width):
     def one(p):
         im = Image.open(p)
         if width:
@@ -31,10 +31,10 @@ def load(paths, width):  # what a Pillow user does: open, upright, resize (draft
         return list(ex.map(one, paths))
 
 
-def aligned(paths, width):  # shimmy mode's frames, made with giffy's alignment code (Pillow has none)
+def aligned_by_giffy(paths, width):
     with ThreadPoolExecutor(4) as ex:
-        fr = list(ex.map(lambda p: giffy._upright(p, width), paths))
-        sm = list(ex.map(A.small, fr))
+        fr = list(ex.map(lambda p: giffy._load_with_crop_room(p, width), paths))
+        sm = list(ex.map(A.analysis_copy, fr))
         al = A.find(fr, A.CENTER, sm)
         boxes = A.crop_boxes(fr[0].size, A.refine(fr, al))
         fr = list(ex.map(lambda fb: fb[0].crop(fb[1]), zip(fr, boxes)))
@@ -51,7 +51,7 @@ def aligned(paths, width):  # shimmy mode's frames, made with giffy's alignment 
 
 def save(frames, out, mode):
     seq = [frames[i] for i in order_for(mode, len(frames))]
-    kw = {} if mode == "normal" else {"loop": 0}   # no loop key = plays once
+    kw = {} if mode == "normal" else {"loop": 0}  # Pillow: no loop key means it plays once
     seq[0].save(out, save_all=True, append_images=seq[1:], duration=100, **kw)
 
 
@@ -97,7 +97,7 @@ for d in map(Path, sys.argv[2:]):
     paths = sorted(p for p in d.iterdir() if p.suffix.lower() in (".jpg", ".jpeg"))
     for width in WIDTHS:
         for mode in ("normal", "loop", "shimmy"):
-            prep = (lambda: aligned(paths, width)) if mode == "shimmy" else (lambda: load(paths, width))
+            prep = (lambda: aligned_by_giffy(paths, width)) if mode == "shimmy" else (lambda: load_with_pillow(paths, width))
             refs = prep()
             label = "full" if not width else str(width)
             row = {"shot": d.name, "n": len(paths), "size": label, "mode": mode, "gif": f"{refs[0].width}x{refs[0].height}"}

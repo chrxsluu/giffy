@@ -36,7 +36,7 @@ if __name__ == "__main__":
         (OUT / f"{d.name}-before.gif").write_bytes(before.gif)
         (OUT / f"{d.name}-after.gif").write_bytes(after.gif)
         al = after.alignment
-        w0, h0 = giffy._upright(paths[0], None).size
+        w0, h0 = giffy._load_with_crop_room(paths[0], None).size
         lines += [f"{d.name}: {len(paths)} photos {w0}x{h0}",
                   f"  status {al.status}, confidence {al.confidence:.2f}, point ({al.point[0]:.3f}, {al.point[1]:.3f})",
                   "  shifts at full size, px: " + ", ".join(f"({dx * w0:+.0f}, {dy * h0:+.0f})" for dx, dy in al.shifts),

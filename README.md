@@ -132,7 +132,7 @@ What they cover:
 - **The encoder:** sizes from 1×1 to 25 MP, every LZW code size, lossless small palettes, lossy colour fidelity, EXIF orientation, resizing, thread-count determinism, bad arguments and randomised shots.
 - **Alignment:** generated shots with known shifts, covering foreground vs background, taps on other frames, plain spots, flat and dark shots, repeating patterns, a weak lens and taps at the frame edge.
 - **Lighting:** known lens colour differences are removed without changing the overall look.
-- **Modes:** normal plays once in order, and loop is byte-for-byte giffy's output from before alignment existed.
+- **Modes:** normal plays once in order, and loop's exact output bytes are pinned, so no change to the encoder goes unnoticed.
 
 The suite also passes under AddressSanitizer and UBSan (clang on macOS, gcc on Linux), and on Python 3.11 with Pillow 9.4 (Raspberry Pi OS Bookworm's versions).
 

@@ -1,8 +1,3 @@
-/* giffy's hot loops: shared palette, dithering + lossy LZW, exact mapping.
- *
- * Every function releases the GIL while it works, so Python threads run them in
- * parallel (one frame per thread). Output never depends on the thread count.
- */
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
 #include <float.h>
@@ -11,11 +6,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define MAX_SIDE 65535                 /* GIF stores sizes as 16-bit */
-#define LUT_SIZE (1 << 18)             /* nearest-colour table: 6 bits per channel */
+#define MAX_SIDE 65535  /* GIF stores sizes as 16-bit */
+#define LUT_SIZE (64 * 64 * 64)
 #define KMEANS_ITERS 1
-
-/* ------------------------------------------------------------------ palette */
+#define SAMPLE_PIXELS (1 << 20)
 
 typedef struct { int n; int32_t r[256], g[256], b[256]; float fr[256], fg[256], fb[256]; } Pal;
 
@@ -33,7 +27,7 @@ static int load_pal(const Py_buffer *pb, Pal *p) {
     return 0;
 }
 
-/* Smallest of d[0..n), as 8 independent lanes so it vectorises (also on plain SSE2). */
+/* 8 independent lanes, because compilers only vectorise the loop that way (also on plain SSE2). */
 static inline float min_of(const float *d, int n) {
     float m[8] = {FLT_MAX, FLT_MAX, FLT_MAX, FLT_MAX, FLT_MAX, FLT_MAX, FLT_MAX, FLT_MAX};
     int i = 0;
@@ -44,8 +38,7 @@ static inline float min_of(const float *d, int n) {
     return m[0];
 }
 
-/* Index of the closest palette colour (squared RGB distance; ties -> lowest index).
- * Floats hold these integer distances (< 2^24) exactly and multiply fast everywhere. */
+/* Floats hold these integer distances (< 2^24) exactly. */
 static int nearest(const Pal *p, int r, int g, int b) {
     float d[256];
     const float fr = (float)r, fg = (float)g, fb = (float)b;
@@ -60,33 +53,30 @@ static int nearest(const Pal *p, int r, int g, int b) {
     return i;
 }
 
-/* Shared between threads. A slot holds 0xFFFF until someone fills it with the
- * nearest colour to the bin's centre; the value depends only on the bin, so
- * racing fills write the same number (relaxed atomics keep that well-defined). */
+/* Threads race to fill a slot, always with the same value. C11 makes a plain racing
+ * write undefined, hence the relaxed atomics. */
 static inline int lut_get(uint16_t *lut, const Pal *p, int r, int g, int b) {
     int key = ((r >> 2) << 12) | ((g >> 2) << 6) | (b >> 2);
     uint16_t v = __atomic_load_n(&lut[key], __ATOMIC_RELAXED);
-    if (v >= (unsigned)p->n) {   /* empty (0xFFFF), or a slot left by another palette */
+    if (v >= (unsigned)p->n) {
         v = (uint16_t)nearest(p, (r & ~3) | 2, (g & ~3) | 2, (b & ~3) | 2);
         __atomic_store_n(&lut[key], v, __ATOMIC_RELAXED);
     }
     return v;
 }
 
-/* Small open-addressing set of 24-bit colours, for the exact-palette path. */
 #define CSET 1024
 typedef struct { uint32_t key[CSET]; uint8_t idx[CSET]; int n; } ColorSet;
 
 static inline uint32_t chash(uint32_t c) { return (c * 2654435761u) >> 22; }
 
-/* 1 = added, 0 = already there, -1 = set full (more than `cap` colours). */
-static int cset_add(ColorSet *s, uint32_t c, int cap) {
+static int cset_add_if_room(ColorSet *s, uint32_t c, int cap) {
     uint32_t h = chash(c), k = c + 1;
     while (s->key[h]) {
-        if (s->key[h] == k) return 0;
+        if (s->key[h] == k) return 1;
         h = (h + 1) & (CSET - 1);
     }
-    if (s->n == cap) return -1;
+    if (s->n == cap) return 0;
     s->key[h] = k;
     s->idx[h] = (uint8_t)s->n++;
     return 1;
@@ -111,52 +101,50 @@ static int cmp_u32(const void *a, const void *b) {
     return (x > y) - (x < y);
 }
 
-/* Wu's colour quantizer on a 32-level-per-channel histogram. */
-typedef struct { int64_t n, r, g, b, q; } Mom;
-typedef struct { int lo[3], hi[3]; double sse; } Box;   /* lo exclusive, hi inclusive, 0..32 */
+typedef struct { int64_t n, r, g, b, q; } WuMoments;
+typedef struct { int lo_excl[3], hi_incl[3]; double sse; } WuBox;
 
 #define MI(r, g, b) (((r) * 33 + (g)) * 33 + (b))
 
-static Mom vol(const Mom *m, const Box *x) {
-    const int r0 = x->lo[0], r1 = x->hi[0], g0 = x->lo[1], g1 = x->hi[1], b0 = x->lo[2], b1 = x->hi[2];
-    const Mom *a = &m[MI(r1, g1, b1)], *b = &m[MI(r1, g1, b0)], *c = &m[MI(r1, g0, b1)], *d = &m[MI(r1, g0, b0)];
-    const Mom *e = &m[MI(r0, g1, b1)], *f = &m[MI(r0, g1, b0)], *g = &m[MI(r0, g0, b1)], *h = &m[MI(r0, g0, b0)];
-    Mom v;
+static WuMoments vol(const WuMoments *m, const WuBox *x) {
+    const int r0 = x->lo_excl[0], r1 = x->hi_incl[0], g0 = x->lo_excl[1], g1 = x->hi_incl[1], b0 = x->lo_excl[2], b1 = x->hi_incl[2];
+    const WuMoments *a = &m[MI(r1, g1, b1)], *b = &m[MI(r1, g1, b0)], *c = &m[MI(r1, g0, b1)], *d = &m[MI(r1, g0, b0)];
+    const WuMoments *e = &m[MI(r0, g1, b1)], *f = &m[MI(r0, g1, b0)], *g = &m[MI(r0, g0, b1)], *h = &m[MI(r0, g0, b0)];
+    WuMoments v;
 #define V(F) v.F = a->F - b->F - c->F + d->F - e->F + f->F + g->F - h->F
     V(n); V(r); V(g); V(b); V(q);
 #undef V
     return v;
 }
 
-static double mom_sse(Mom v) {
+static double mom_sse(WuMoments v) {
     if (v.n == 0) return 0;
     return (double)v.q - ((double)v.r * v.r + (double)v.g * v.g + (double)v.b * v.b) / (double)v.n;
 }
 
-static double mom_score(Mom v) {   /* bigger = tighter cluster; summed over both halves */
+static double mom_tightness(WuMoments v) {
     return ((double)v.r * v.r + (double)v.g * v.g + (double)v.b * v.b) / (double)v.n;
 }
 
-/* Split box *x at its best cut into *x and *y. 0 if no cut leaves both halves non-empty. */
-static int wu_cut(const Mom *m, Box *x, Box *y) {
-    Mom whole = vol(m, x);
+static int wu_try_cut(const WuMoments *m, WuBox *x, WuBox *y) {
+    WuMoments whole = vol(m, x);
     double best = -1;
     int bax = -1, bcut = 0;
     for (int ax = 0; ax < 3; ax++) {
-        for (int cut = x->lo[ax] + 1; cut < x->hi[ax]; cut++) {
-            Box l = *x;
-            l.hi[ax] = cut;
-            Mom lv = vol(m, &l), rv;
+        for (int cut = x->lo_excl[ax] + 1; cut < x->hi_incl[ax]; cut++) {
+            WuBox l = *x;
+            l.hi_incl[ax] = cut;
+            WuMoments lv = vol(m, &l), rv;
             rv.n = whole.n - lv.n; rv.r = whole.r - lv.r; rv.g = whole.g - lv.g; rv.b = whole.b - lv.b;
             if (lv.n == 0 || rv.n == 0) continue;
-            double s = mom_score(lv) + mom_score(rv);
+            double s = mom_tightness(lv) + mom_tightness(rv);
             if (s > best) { best = s; bax = ax; bcut = cut; }
         }
     }
     if (bax < 0) return 0;
     *y = *x;
-    x->hi[bax] = bcut;
-    y->lo[bax] = bcut;
+    x->hi_incl[bax] = bcut;
+    y->lo_excl[bax] = bcut;
     x->sse = mom_sse(vol(m, x));
     y->sse = mom_sse(vol(m, y));
     return 1;
@@ -164,104 +152,93 @@ static int wu_cut(const Mom *m, Box *x, Box *y) {
 
 typedef struct { int n; uint8_t rgb[768]; int exact; int err; } PalOut;
 
-static void build_palette(const uint8_t **px, int nf, size_t npix, int w, int k, PalOut *o) {
-    o->err = 0;
-    /* 1. Few enough colours? Then the palette is exactly those, sorted (lossless). */
-    ColorSet *cs = calloc(1, sizeof *cs);
-    if (!cs) { o->err = 1; return; }
-    int exact = 1;
-    for (int f = 0; f < nf && exact; f++) {
+static int exact_palette(const uint8_t **px, int nf, size_t npix, int k, ColorSet *cs, PalOut *o) {
+    for (int f = 0; f < nf; f++) {
         const uint8_t *p = px[f];
         uint32_t prev = 0xFFFFFFFF;
         for (size_t i = 0; i < npix; i++, p += 3) {
             uint32_t c = ((uint32_t)p[0] << 16) | ((uint32_t)p[1] << 8) | p[2];
             if (c == prev) continue;
             prev = c;
-            if (cset_add(cs, c, k) < 0) { exact = 0; break; }
+            if (!cset_add_if_room(cs, c, k)) return 0;
         }
     }
-    if (exact) {
-        uint32_t cols[256];
-        int n = 0;
-        for (int i = 0; i < CSET; i++) if (cs->key[i]) cols[n++] = cs->key[i] - 1;
-        qsort(cols, n, sizeof cols[0], cmp_u32);
-        for (int i = 0; i < n; i++) {
-            o->rgb[3 * i] = cols[i] >> 16; o->rgb[3 * i + 1] = (cols[i] >> 8) & 255; o->rgb[3 * i + 2] = cols[i] & 255;
-        }
-        o->n = n;
-        o->exact = 1;
-        free(cs);
-        return;
+    uint32_t cols[256];
+    int n = 0;
+    for (int i = 0; i < CSET; i++) if (cs->key[i]) cols[n++] = cs->key[i] - 1;
+    qsort(cols, n, sizeof cols[0], cmp_u32);
+    for (int i = 0; i < n; i++) {
+        o->rgb[3 * i] = cols[i] >> 16; o->rgb[3 * i + 1] = (cols[i] >> 8) & 255; o->rgb[3 * i + 2] = cols[i] & 255;
     }
-    free(cs);
-    o->exact = 0;
+    o->n = n;
+    return 1;
+}
 
-    /* 2. Histogram of a ~1M-pixel sample, 5 bits per channel, with exact sums. */
-    Mom *hist = calloc(32 * 32 * 32, sizeof *hist), *m = calloc(33 * 33 * 33, sizeof *m);
-    Box *boxes = malloc(sizeof(Box) * k);
-    if (!hist || !m || !boxes) { free(hist); free(m); free(boxes); o->err = 1; return; }
-    /* every stride-th pixel of the frames laid end to end; a stride sharing no
-     * factor with the width walks through every column instead of a few */
-    const uint64_t total = (uint64_t)npix * (uint64_t)nf;
-    uint64_t stride = total >> 20, j = 0;
+static uint64_t stride_through_every_column(uint64_t total, int w) {
+    uint64_t stride = total / SAMPLE_PIXELS;
     if (stride < 1) stride = 1;
     while (gcd(stride, (uint64_t)w) != 1) stride++;
+    return stride;
+}
+
+static void sample_histogram(const uint8_t **px, int nf, size_t npix, int w, WuMoments *hist) {
+    const uint64_t stride = stride_through_every_column((uint64_t)npix * (uint64_t)nf, w);
+    uint64_t j = 0;
     for (int f = 0; f < nf; f++, j -= npix) {
         for (; j < npix; j += stride) {
             const uint8_t *q = px[f] + 3 * j;
             int r = q[0], g = q[1], b = q[2];
-            Mom *c = &hist[((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)];
+            WuMoments *c = &hist[((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)];
             c->n++; c->r += r; c->g += g; c->b += b; c->q += r * r + g * g + b * b;
         }
     }
-    /* cumulative moments (Wu 1991) */
+}
+
+static void accumulate_moments(const WuMoments *hist, WuMoments *m) {
     for (int r = 1; r <= 32; r++) {
-        Mom area[33];
+        WuMoments area[33];
         memset(area, 0, sizeof area);
         for (int g = 1; g <= 32; g++) {
-            Mom line = {0, 0, 0, 0, 0};
+            WuMoments line = {0, 0, 0, 0, 0};
             for (int b = 1; b <= 32; b++) {
-                const Mom *c = &hist[((r - 1) << 10) | ((g - 1) << 5) | (b - 1)];
+                const WuMoments *c = &hist[((r - 1) << 10) | ((g - 1) << 5) | (b - 1)];
                 line.n += c->n; line.r += c->r; line.g += c->g; line.b += c->b; line.q += c->q;
                 area[b].n += line.n; area[b].r += line.r; area[b].g += line.g; area[b].b += line.b; area[b].q += line.q;
-                const Mom *u = &m[MI(r - 1, g, b)];
-                Mom *d = &m[MI(r, g, b)];
+                const WuMoments *u = &m[MI(r - 1, g, b)];
+                WuMoments *d = &m[MI(r, g, b)];
                 d->n = u->n + area[b].n; d->r = u->r + area[b].r; d->g = u->g + area[b].g;
                 d->b = u->b + area[b].b; d->q = u->q + area[b].q;
             }
         }
     }
-    /* 3. Keep splitting the box with the most error until there are k. */
+}
+
+static int split_worst_boxes(const WuMoments *m, int k, WuBox *boxes) {
     int nb = 1;
-    boxes[0] = (Box){{0, 0, 0}, {32, 32, 32}, 0};
+    boxes[0] = (WuBox){{0, 0, 0}, {32, 32, 32}, 0};
     boxes[0].sse = mom_sse(vol(m, &boxes[0]));
     while (nb < k) {
         int pick = -1;
         double worst = 0;
         for (int i = 0; i < nb; i++) if (boxes[i].sse > worst) { worst = boxes[i].sse; pick = i; }
-        if (pick < 0) break;                         /* every box is a single colour */
-        if (!wu_cut(m, &boxes[pick], &boxes[nb])) { boxes[pick].sse = 0; continue; }
+        if (pick < 0) break;
+        if (!wu_try_cut(m, &boxes[pick], &boxes[nb])) { boxes[pick].sse = 0; continue; }
         nb++;
     }
-    /* 4. Box means, then k-means over the occupied bins to tighten them. */
-    float cr[256], cg[256], cb[256];
-    for (int i = 0; i < nb; i++) {
-        Mom v = vol(m, &boxes[i]);
-        cr[i] = (float)((double)v.r / v.n); cg[i] = (float)((double)v.g / v.n); cb[i] = (float)((double)v.b / v.n);
-    }
+    return nb;
+}
+
+static int drop_empty_bins(WuMoments *hist) {
     int nbins = 0;
-    for (int i = 0; i < 32 * 32 * 32; i++) if (hist[i].n) hist[nbins++] = hist[i];   /* compact in place */
-    float *mean = malloc(sizeof(float) * 3 * (size_t)nbins);
-    if (!mean) { free(hist); free(m); free(boxes); o->err = 1; return; }
-    for (int i = 0; i < nbins; i++) {
-        mean[3 * i] = (float)((double)hist[i].r / hist[i].n);
-        mean[3 * i + 1] = (float)((double)hist[i].g / hist[i].n);
-        mean[3 * i + 2] = (float)((double)hist[i].b / hist[i].n);
-    }
+    for (int i = 0; i < 32 * 32 * 32; i++) if (hist[i].n) hist[nbins++] = hist[i];
+    return nbins;
+}
+
+static void kmeans(const WuMoments *bins, const float *mean, int nbins, int nb, float *cr, float *cg, float *cb) {
     for (int it = 0; it < KMEANS_ITERS; it++) {
         int64_t sr[256] = {0}, sg[256] = {0}, sb[256] = {0}, sn[256] = {0};
         for (int i = 0; i < nbins; i++) {
-            const Mom *hb = &hist[i];
+            const WuMoments *hb = &bins[i];
             const float r = mean[3 * i], g = mean[3 * i + 1], b = mean[3 * i + 2];
             float d[256];
             for (int c = 0; c < nb; c++) {
@@ -278,12 +255,48 @@ static void build_palette(const uint8_t **px, int nf, size_t npix, int w, int k,
             cb[c] = (float)((double)sb[c] / sn[c]);
         }
     }
-    for (int i = 0; i < nb; i++) {   /* centroids stay within 0..255: they are means of pixels */
+}
+
+static int fitted_palette(const uint8_t **px, int nf, size_t npix, int w, int k, PalOut *o) {
+    WuMoments *hist = calloc(32 * 32 * 32, sizeof *hist), *m = calloc(33 * 33 * 33, sizeof *m);
+    WuBox *boxes = malloc(sizeof(WuBox) * k);
+    float *mean = NULL;
+    int ok = 0;
+    if (!hist || !m || !boxes) goto done;
+    sample_histogram(px, nf, npix, w, hist);
+    accumulate_moments(hist, m);
+    const int nb = split_worst_boxes(m, k, boxes);
+    float cr[256], cg[256], cb[256];
+    for (int i = 0; i < nb; i++) {
+        WuMoments v = vol(m, &boxes[i]);
+        cr[i] = (float)((double)v.r / v.n); cg[i] = (float)((double)v.g / v.n); cb[i] = (float)((double)v.b / v.n);
+    }
+    const int nbins = drop_empty_bins(hist);
+    mean = malloc(sizeof(float) * 3 * (size_t)nbins);
+    if (!mean) goto done;
+    for (int i = 0; i < nbins; i++) {
+        mean[3 * i] = (float)((double)hist[i].r / hist[i].n);
+        mean[3 * i + 1] = (float)((double)hist[i].g / hist[i].n);
+        mean[3 * i + 2] = (float)((double)hist[i].b / hist[i].n);
+    }
+    kmeans(hist, mean, nbins, nb, cr, cg, cb);
+    for (int i = 0; i < nb; i++) {
         o->rgb[3 * i] = (uint8_t)(cr[i] + 0.5f); o->rgb[3 * i + 1] = (uint8_t)(cg[i] + 0.5f);
         o->rgb[3 * i + 2] = (uint8_t)(cb[i] + 0.5f);
     }
     o->n = nb;
+    ok = 1;
+done:
     free(mean); free(hist); free(m); free(boxes);
+    return ok;
+}
+
+static void build_palette(const uint8_t **px, int nf, size_t npix, int w, int k, PalOut *o) {
+    ColorSet *cs = calloc(1, sizeof *cs);
+    if (!cs) { o->err = 1; return; }
+    o->exact = exact_palette(px, nf, npix, k, cs, o);
+    free(cs);
+    o->err = !o->exact && !fitted_palette(px, nf, npix, w, k, o);
 }
 
 static int check_size(Py_ssize_t w, Py_ssize_t h) {
@@ -310,7 +323,6 @@ static PyObject *py_palette(PyObject *self, PyObject *args) {
     PyObject *res = NULL;
     Py_ssize_t got = 0;
     if (!bufs || !px) { PyErr_NoMemory(); goto done; }
-    const size_t npix = (size_t)w * (size_t)h;   /* only trusted once a buffer of 3x that exists */
     for (; got < nf; got++) {
         if (PyObject_GetBuffer(PySequence_Fast_GET_ITEM(fast, got), &bufs[got], PyBUF_SIMPLE) < 0) goto done;
         if ((uint64_t)bufs[got].len != (uint64_t)w * (uint64_t)h * 3) {
@@ -320,6 +332,7 @@ static PyObject *py_palette(PyObject *self, PyObject *args) {
         }
         px[got] = bufs[got].buf;
     }
+    const size_t npix = (size_t)w * (size_t)h;
     PalOut o;
     Py_BEGIN_ALLOW_THREADS
     build_palette(px, (int)nf, npix, (int)w, k, &o);
@@ -333,9 +346,6 @@ done:
     return res;
 }
 
-/* ------------------------------------------------------------- exact remap */
-
-/* Palette index of every pixel, for palettes that hold every colour in the shot. */
 static PyObject *py_remap(PyObject *self, PyObject *args) {
     Py_buffer rgb, palb;
     Py_ssize_t w, h;
@@ -351,7 +361,7 @@ static PyObject *py_remap(PyObject *self, PyObject *args) {
     uint8_t *o = (uint8_t *)PyBytes_AS_STRING(out);
     const uint8_t *s = rgb.buf;
     Py_BEGIN_ALLOW_THREADS
-    for (int i = 0; i < p.n; i++) cset_add(cs, ((uint32_t)p.r[i] << 16) | ((uint32_t)p.g[i] << 8) | (uint32_t)p.b[i], 256);
+    for (int i = 0; i < p.n; i++) cset_add_if_room(cs, ((uint32_t)p.r[i] << 16) | ((uint32_t)p.g[i] << 8) | (uint32_t)p.b[i], 256);
     for (size_t i = 0; i < npix; i++, s += 3) {
         int k = cset_find(cs, ((uint32_t)s[0] << 16) | ((uint32_t)s[1] << 8) | s[2]);
         o[i] = (uint8_t)(k >= 0 ? k : nearest(&p, s[0], s[1], s[2]));
@@ -363,11 +373,10 @@ done:
     return out;
 }
 
-/* ---------------------------------------------------------------------- lzw */
-
 #define HBITS 14
 #define HSIZE (1 << HBITS)
 #define NONE 0xFFFF
+#define GIF_MAX_CODES 4096
 
 typedef struct { uint8_t *out; size_t pos, blk; int cnt; uint64_t acc; int nbits; } BitW;
 
@@ -376,7 +385,7 @@ static inline void put_byte(BitW *b, uint8_t v) {
     if (++b->cnt == 255) { b->out[b->blk] = 255; b->blk = b->pos++; b->cnt = 0; }
 }
 
-static inline void emit(BitW *b, uint32_t code, int size) {   /* GIF packs codes LSB first */
+static inline void emit(BitW *b, uint32_t code, int size) {  /* GIF packs codes LSB first */
     b->acc |= (uint64_t)code << b->nbits;
     b->nbits += size;
     while (b->nbits >= 8) { put_byte(b, (uint8_t)b->acc); b->acc >>= 8; b->nbits -= 8; }
@@ -384,62 +393,59 @@ static inline void emit(BitW *b, uint32_t code, int size) {   /* GIF packs codes
 
 typedef struct {
     BitW b;
-    uint32_t clear, eoi, nxt, gen, w;   /* w: code of the string so far */
-    int size, min, hash;                /* hash: 0 = child lists only (lossy path) */
-    uint32_t *keys;                     /* (gen << 20 | w << 8 | c), other generations = empty */
+    uint32_t clear, eoi, nxt, gen, prefix;
+    int size, min, use_hash;
+    uint32_t *keys;
     uint16_t *codes;
-    uint16_t *first, *next;             /* optional child lists: first[w], next[child] */
-    uint8_t *sym;                       /* last index of each code's string */
+    uint16_t *first_child, *next_sibling;
+    uint8_t *last_index;
 } Lzw;
 
-typedef struct { uint32_t keys[HSIZE]; uint16_t codes[HSIZE], first[4096], next[4096]; uint8_t sym[4096]; } LzwMem;
+typedef struct { uint32_t keys[HSIZE]; uint16_t codes[HSIZE], first_child[GIF_MAX_CODES], next_sibling[GIF_MAX_CODES]; uint8_t last_index[GIF_MAX_CODES]; } LzwMem;
 
 static void lzw_start(Lzw *z, int min, uint8_t *out, LzwMem *m, int children) {
     z->min = min; z->clear = 1u << min; z->eoi = z->clear + 1; z->nxt = z->eoi + 1; z->gen = 1;
     z->size = min + 1; z->keys = m->keys; z->codes = m->codes;
-    z->first = children ? m->first : NULL; z->next = m->next; z->sym = m->sym;
-    z->hash = !children;
-    if (z->hash) memset(m->keys, 0, sizeof m->keys);
-    if (children) memset(m->first, 0xFF, sizeof m->first);
+    z->first_child = children ? m->first_child : NULL; z->next_sibling = m->next_sibling; z->last_index = m->last_index;
+    z->use_hash = !children;
+    if (z->use_hash) memset(m->keys, 0, sizeof m->keys);
+    if (children) memset(m->first_child, 0xFF, sizeof m->first_child);
     z->b = (BitW){out, 2, 1, 0, 0, 0};
     out[0] = (uint8_t)min;
     emit(&z->b, z->clear, z->size);
 }
 
-/* Code for "string so far + c", or -1. *slot gets where to add it. */
-static inline int lzw_child(const Lzw *z, uint32_t c, uint32_t *slot) {
-    const uint32_t key = (z->w << 8) | c, tag = (z->gen << 20) | key;
+static inline int lzw_find_child(const Lzw *z, uint32_t c, uint32_t *free_slot) {
+    const uint32_t key = (z->prefix << 8) | c, tag = (z->gen << 20) | key;
     uint32_t hp = (key * 2654435761u) >> (32 - HBITS), s;
     while (((s = z->keys[hp]) >> 20) == z->gen) {
         if (s == tag) return z->codes[hp];
         hp = (hp + 1) & (HSIZE - 1);
     }
-    *slot = hp;
+    *free_slot = hp;
     return -1;
 }
 
-/* The string can't grow by c: send it, learn "string + c", start again from c. */
-static inline void lzw_add(Lzw *z, uint32_t c, uint32_t slot) {
-    emit(&z->b, z->w, z->size);
+static inline void lzw_end_string(Lzw *z, uint32_t c, uint32_t slot) {
+    emit(&z->b, z->prefix, z->size);
     const uint32_t code = z->nxt++;
-    if (z->hash) { z->keys[slot] = (z->gen << 20) | (z->w << 8) | c; z->codes[slot] = (uint16_t)code; }
-    if (z->first) { z->sym[code] = (uint8_t)c; z->next[code] = z->first[z->w]; z->first[z->w] = (uint16_t)code; }
+    if (z->use_hash) { z->keys[slot] = (z->gen << 20) | (z->prefix << 8) | c; z->codes[slot] = (uint16_t)code; }
+    if (z->first_child) { z->last_index[code] = (uint8_t)c; z->next_sibling[code] = z->first_child[z->prefix]; z->first_child[z->prefix] = (uint16_t)code; }
     if (z->nxt > (1u << z->size) && z->size < 12) z->size++;
-    if (z->nxt == 4096) {                            /* table full: start over */
+    if (z->nxt == GIF_MAX_CODES) {
         emit(&z->b, z->clear, z->size);
         z->size = z->min + 1;
         z->nxt = z->eoi + 1;
-        if (++z->gen == 4096) { if (z->hash) memset(z->keys, 0, sizeof *z->keys * HSIZE); z->gen = 1; }
-        if (z->first) memset(z->first, 0xFF, sizeof *z->first * 4096);
+        if (++z->gen == 4096) { if (z->use_hash) memset(z->keys, 0, sizeof *z->keys * HSIZE); z->gen = 1; }
+        if (z->first_child) memset(z->first_child, 0xFF, sizeof *z->first_child * GIF_MAX_CODES);
     }
-    z->w = c;
+    z->prefix = c;
 }
 
-/* Returns bytes written: min code size, sub-blocks, terminator. */
 static size_t lzw_finish(Lzw *z) {
     BitW *b = &z->b;
-    emit(b, z->w, z->size);
-    /* the decoder adds one more table entry on reading w, which may widen the next code */
+    emit(b, z->prefix, z->size);
+    /* a GIF decoder adds one more table entry on reading the last string, which may widen the next code */
     emit(b, z->eoi, (z->nxt == (1u << z->size) && z->size < 12) ? z->size + 1 : z->size);
     if (b->nbits) put_byte(b, (uint8_t)b->acc);
     if (b->cnt) { b->out[b->blk] = (uint8_t)b->cnt; b->out[b->pos++] = 0; }
@@ -447,25 +453,24 @@ static size_t lzw_finish(Lzw *z) {
     return b->pos;
 }
 
-/* Bytes needed for the LZW output of n pixels (<= one 12-bit code per pixel, plus clears). */
-static size_t lzw_cap(size_t n) {
+/* GIF codes are at most 12 bits: one per pixel, plus clears and a length byte per 255. */
+static size_t lzw_max_bytes(size_t n) {
     size_t raw = (12 * (n + n / 3000 + 8)) / 8 + 8;
     return raw + raw / 255 + 16;
 }
 
-/* Returns 0 if an index doesn't fit min code size. */
 static size_t lzw_encode(const uint8_t *idx, size_t n, int min, uint8_t *out, LzwMem *m) {
     Lzw z;
     lzw_start(&z, min, out, m, 0);
-    z.w = idx[0];
-    if (z.w >= z.clear) return 0;
+    z.prefix = idx[0];
+    if (z.prefix >= z.clear) return 0;
     for (size_t i = 1; i < n; i++) {
         const uint32_t c = idx[i];
         if (c >= z.clear) return 0;
         uint32_t slot;
-        int code = lzw_child(&z, c, &slot);
-        if (code >= 0) z.w = (uint32_t)code;
-        else lzw_add(&z, c, slot);
+        int code = lzw_find_child(&z, c, &slot);
+        if (code >= 0) z.prefix = (uint32_t)code;
+        else lzw_end_string(&z, c, slot);
     }
     return lzw_finish(&z);
 }
@@ -478,7 +483,7 @@ static PyObject *py_lzw(PyObject *self, PyObject *args) {
     LzwMem *m = NULL;
     if (min < 2 || min > 8) { PyErr_SetString(PyExc_ValueError, "min code size must be 2..8"); goto done; }
     if (ib.len < 1) { PyErr_SetString(PyExc_ValueError, "no pixels"); goto done; }
-    size_t n = (size_t)ib.len, cap = lzw_cap(n);
+    size_t n = (size_t)ib.len, cap = lzw_max_bytes(n);
     m = malloc(sizeof *m);
     if (!m || cap > (size_t)PY_SSIZE_T_MAX) { PyErr_NoMemory(); goto done; }
     out = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)cap);
@@ -495,78 +500,72 @@ done:
     return out;
 }
 
-/* ---------------------------------------------------- dither + lzw in one pass */
-
 static inline int32_t dist2(const Pal *p, int k, const int v[3]) {
     int32_t dr = p->r[k] - v[0], dg = p->g[k] - v[1], db = p->b[k] - v[2];
     return dr * dr + dg * dg + db * db;
 }
 
-/* Floyd-Steinberg (error x strength/16) in reading order, feeding LZW as it goes.
- * With lossy > 0, a pixel whose nearest colour would end the current LZW string
- * may instead take any colour that continues it, if that colour is at most
- * `lossy` RGB units further from the pixel's target; its error is diffused like
- * any other, so the area keeps its colour on average. */
+static inline int nearest_child_within(const Lzw *z, const Pal *p, int k, const int v[3], float lossy) {
+    int code = -1;
+    int32_t bd = -1;
+    for (uint32_t ch = z->first_child[z->prefix]; ch != NONE; ch = z->next_sibling[ch]) {
+        const int s = z->last_index[ch];
+        if (s == k) return (int)ch;
+        if (bd < 0) { const float lim = sqrtf((float)dist2(p, k, v)) + lossy; bd = (int32_t)(lim * lim) + 1; }
+        const int32_t dc = dist2(p, s, v);
+        if (dc < bd) { bd = dc; code = (int)ch; }
+    }
+    return code;
+}
+
+static inline int add_error(uint8_t c, int32_t err_x256) {
+    const int t = c + ((err_x256 + 128) >> 8);
+    return t < 0 ? 0 : t > 255 ? 255 : t;
+}
+
 static int encode_dither(const uint8_t *rgb, int w, int h, const Pal *p, uint16_t *lut, int min,
                          float lossy, int strength, uint8_t *out, size_t *len) {
-    int32_t *e0 = calloc((size_t)(w + 2) * 3, sizeof *e0), *e1 = calloc((size_t)(w + 2) * 3, sizeof *e1);
+    int32_t *row_err = calloc((size_t)(w + 2) * 3, sizeof *row_err), *next_err = calloc((size_t)(w + 2) * 3, sizeof *next_err);
     LzwMem *m = malloc(sizeof *m);
-    if (!e0 || !e1 || !m) { free(e0); free(e1); free(m); return -1; }
-    /* Floyd-Steinberg weights 7, 3, 5, 1 (/16), times strength/16: errors are x256 */
-    const int32_t w7 = 7 * strength, w3 = 3 * strength, w5 = 5 * strength, w1 = strength;
+    if (!row_err || !next_err || !m) { free(row_err); free(next_err); free(m); return -1; }
+    const int32_t to_right = 7 * strength, to_down_left = 3 * strength, to_down = 5 * strength, to_down_right = strength;
     Lzw z;
     lzw_start(&z, min, out, m, lossy > 0);
     for (int y = 0; y < h; y++) {
         const uint8_t *s = rgb + (size_t)y * w * 3;
-        const int32_t *in = e0 + 3;   /* error for this row, x256, column x at in[3x] */
-        int32_t *nx = e1 + 3;         /* error for the next row; column -1 is padding */
-        /* in registers: 7/16 from the left neighbour (f*), and the next row's
-         * running sums for columns x-1 (a*) and x (b*) */
-        int32_t fr = 0, fg = 0, fb = 0, ar = 0, ag = 0, ab = 0, br = 0, bg = 0, bb = 0;
+        const int32_t *in = row_err + 3;
+        int32_t *next = next_err + 3;
+        int32_t right_r = 0, right_g = 0, right_b = 0, left_r = 0, left_g = 0, left_b = 0, below_r = 0, below_g = 0, below_b = 0;
         for (int x = 0; x < w; x++, s += 3, in += 3) {
-            int v[3];
-            int t;
-            t = s[0] + ((in[0] + fr + 128) >> 8); v[0] = t < 0 ? 0 : t > 255 ? 255 : t;
-            t = s[1] + ((in[1] + fg + 128) >> 8); v[1] = t < 0 ? 0 : t > 255 ? 255 : t;
-            t = s[2] + ((in[2] + fb + 128) >> 8); v[2] = t < 0 ? 0 : t > 255 ? 255 : t;
+            const int v[3] = {add_error(s[0], in[0] + right_r), add_error(s[1], in[1] + right_g), add_error(s[2], in[2] + right_b)};
             int k = lut_get(lut, p, v[0], v[1], v[2]);
             if (x == 0 && y == 0) {
-                z.w = (uint32_t)k;
+                z.prefix = (uint32_t)k;
             } else {
                 uint32_t slot = 0;
                 int code;
-                if (z.first) {
-                    /* one walk over w's children: the exact one ends it; otherwise the
-                     * nearest within `lossy` (first of equals, as in the hash version) */
-                    code = -1;
-                    int32_t bd = -1;
-                    for (uint32_t ch = z.first[z.w]; ch != NONE; ch = z.next[ch]) {
-                        const int s = z.sym[ch];
-                        if (s == k) { code = (int)ch; break; }
-                        if (bd < 0) { const float lim = sqrtf((float)dist2(p, k, v)) + lossy; bd = (int32_t)(lim * lim) + 1; }
-                        const int32_t dc = dist2(p, s, v);
-                        if (dc < bd) { bd = dc; code = (int)ch; }
-                    }
-                    if (code >= 0) k = z.sym[code];
+                if (z.first_child) {
+                    code = nearest_child_within(&z, p, k, v, lossy);
+                    if (code >= 0) k = z.last_index[code];
                 } else {
-                    code = lzw_child(&z, (uint32_t)k, &slot);
+                    code = lzw_find_child(&z, (uint32_t)k, &slot);
                 }
-                if (code >= 0) z.w = (uint32_t)code;
-                else lzw_add(&z, (uint32_t)k, slot);
+                if (code >= 0) z.prefix = (uint32_t)code;
+                else lzw_end_string(&z, (uint32_t)k, slot);
             }
             const int32_t er = v[0] - p->r[k], eg = v[1] - p->g[k], eb = v[2] - p->b[k];
-            fr = w7 * er; fg = w7 * eg; fb = w7 * eb;                   /* right */
-            int32_t *o = nx + 3 * (x - 1);                              /* down-left is now complete */
-            o[0] = ar + w3 * er; o[1] = ag + w3 * eg; o[2] = ab + w3 * eb;
-            ar = br + w5 * er; ag = bg + w5 * eg; ab = bb + w5 * eb;    /* down */
-            br = w1 * er; bg = w1 * eg; bb = w1 * eb;                   /* down-right */
+            right_r = to_right * er; right_g = to_right * eg; right_b = to_right * eb;
+            int32_t *o = next + 3 * (x - 1);
+            o[0] = left_r + to_down_left * er; o[1] = left_g + to_down_left * eg; o[2] = left_b + to_down_left * eb;
+            left_r = below_r + to_down * er; left_g = below_g + to_down * eg; left_b = below_b + to_down * eb;
+            below_r = to_down_right * er; below_g = to_down_right * eg; below_b = to_down_right * eb;
         }
-        int32_t *o = nx + 3 * (w - 1);
-        o[0] = ar; o[1] = ag; o[2] = ab;
-        int32_t *tmp = e0; e0 = e1; e1 = tmp;
+        int32_t *o = next + 3 * (w - 1);
+        o[0] = left_r; o[1] = left_g; o[2] = left_b;
+        int32_t *tmp = row_err; row_err = next_err; next_err = tmp;
     }
     *len = lzw_finish(&z);
-    free(e0); free(e1); free(m);
+    free(row_err); free(next_err); free(m);
     return 0;
 }
 
@@ -584,7 +583,7 @@ static PyObject *py_encode(PyObject *self, PyObject *args) {
     if (min < 2 || min > 8 || p.n > (1 << min)) { PyErr_SetString(PyExc_ValueError, "min code size doesn't fit the palette"); goto done; }
     if (!(lossy >= 0 && lossy <= 255)) { PyErr_SetString(PyExc_ValueError, "lossy must be 0..255"); goto done; }
     if (strength < 0 || strength > 16) { PyErr_SetString(PyExc_ValueError, "strength must be 0..16"); goto done; }
-    out = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)lzw_cap((size_t)w * (size_t)h));
+    out = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)lzw_max_bytes((size_t)w * (size_t)h));
     if (!out) goto done;
     size_t len = 0;
     int err;
@@ -599,15 +598,11 @@ done:
     return out;
 }
 
-/* ---------------------------------------------------------------- matching */
+#define OFF_FRAME (-2.0)
+#define MATCH_MAX 4096
+_Static_assert((uint64_t)MATCH_MAX * 255 * 255 <= UINT32_MAX, "a patch row's sums must fit in 32 bits");
 
-#define NO_SCORE (-2.0)   /* offset where the patch would leave the frame */
-#define MATCH_MAX 4096    /* largest patch side: a row's sums of p*q stay within 32 bits */
-
-/* Zero-mean normalised cross-correlation of the size x size patch at (x, y) in
- * ref against each offset of the search window in other. Scores ignore
- * brightness and contrast; a flat patch or window scores 0. */
-static void match_grid(const uint8_t *ref, const uint8_t *oth, int w, int h, int x, int y, int size,
+static void zero_mean_ncc_grid(const uint8_t *ref, const uint8_t *oth, int w, int h, int x, int y, int size,
                        int dx0, int dy0, int rx, int ry, double *grid) {
     const double n = (double)size * size;
     int64_t sp = 0, spp = 0;
@@ -621,11 +616,11 @@ static void match_grid(const uint8_t *ref, const uint8_t *oth, int w, int h, int
         for (int gx = 0; gx <= 2 * rx; gx++) {
             const int ox = x + dx0 - rx + gx, oy = y + dy0 - ry + gy;
             double *g = &grid[(size_t)gy * (2 * rx + 1) + gx];
-            if (ox < 0 || oy < 0 || ox + size > w || oy + size > h) { *g = NO_SCORE; continue; }
+            if (ox < 0 || oy < 0 || ox + size > w || oy + size > h) { *g = OFF_FRAME; continue; }
             int64_t sq = 0, sqq = 0, spq = 0;
             for (int j = 0; j < size; j++) {
                 const uint8_t *pr = ref + (size_t)(y + j) * w + x, *qr = oth + (size_t)(oy + j) * w + ox;
-                uint32_t rq = 0, rqq = 0, rpq = 0;   /* exact for rows up to MATCH_MAX px; vectorises */
+                uint32_t rq = 0, rqq = 0, rpq = 0;
                 for (int i = 0; i < size; i++) {
                     const uint32_t p = pr[i], q = qr[i];
                     rq += q; rqq += q * q; rpq += p * q;
@@ -654,45 +649,42 @@ static PyObject *py_match(PyObject *self, PyObject *args) {
         dy0 < -MAX_SIDE || dy0 > MAX_SIDE) {
         PyErr_SetString(PyExc_ValueError, "search window out of range"); goto done;
     }
-    if (rx > w) rx = w;   /* a shift past the frame never scores, so a wider window is pure waste */
+    if (rx > w) rx = w;
     if (ry > h) ry = h;
     const int gw = (int)(2 * rx + 1), gh = (int)(2 * ry + 1);
     grid = malloc(sizeof *grid * (size_t)gw * (size_t)gh);
     if (!grid) { PyErr_NoMemory(); goto done; }
-    int bx = -1, by = -1, edge = 0;
+    int bx = -1, by = -1, borders_off_frame = 0;
     double best = -1.0, second = -1.0;
     Py_BEGIN_ALLOW_THREADS
-    match_grid(rb.buf, ob.buf, (int)w, (int)h, (int)x, (int)y, (int)size, (int)dx0, (int)dy0, (int)rx, (int)ry, grid);
-    for (int gy = 0; gy < gh; gy++)   /* first maximum = smallest dy, then smallest dx */
+    zero_mean_ncc_grid(rb.buf, ob.buf, (int)w, (int)h, (int)x, (int)y, (int)size, (int)dx0, (int)dy0, (int)rx, (int)ry, grid);
+    for (int gy = 0; gy < gh; gy++)
         for (int gx = 0; gx < gw; gx++) {
             const double s = grid[(size_t)gy * gw + gx];
-            if (s > NO_SCORE && (bx < 0 || s > best)) { best = s; bx = gx; by = gy; }
+            if (s > OFF_FRAME && (bx < 0 || s > best)) { best = s; bx = gx; by = gy; }
         }
     if (bx >= 0) {
-        /* a best spot next to an off-frame offset may only be the frame's edge, not the match */
         const int nb[4][2] = {{-1, 0}, {1, 0}, {0, -1}, {0, 1}};
         for (int k = 0; k < 4; k++) {
             const int gx = bx + nb[k][0], gy = by + nb[k][1];
-            if (gx >= 0 && gy >= 0 && gx < gw && gy < gh && grid[(size_t)gy * gw + gx] <= NO_SCORE) edge = 1;
+            if (gx >= 0 && gy >= 0 && gx < gw && gy < gh && grid[(size_t)gy * gw + gx] <= OFF_FRAME) borders_off_frame = 1;
         }
         const int rad = size / 4 > 2 ? (int)(size / 4) : 2;
         for (int gy = 0; gy < gh; gy++)
             for (int gx = 0; gx < gw; gx++) {
                 const double s = grid[(size_t)gy * gw + gx];
                 const int far = abs(gx - bx) > rad || abs(gy - by) > rad;
-                if (far && s > NO_SCORE && s > second) second = s;
+                if (far && s > OFF_FRAME && s > second) second = s;
             }
     }
     Py_END_ALLOW_THREADS
     if (bx < 0) res = Py_BuildValue("(nnddO)", dx0, dy0, -1.0, -1.0, Py_True);
-    else res = Py_BuildValue("(nnddO)", dx0 - rx + bx, dy0 - ry + by, best, second, edge ? Py_True : Py_False);
+    else res = Py_BuildValue("(nnddO)", dx0 - rx + bx, dy0 - ry + by, best, second, borders_off_frame ? Py_True : Py_False);
 done:
     free(grid);
     PyBuffer_Release(&rb); PyBuffer_Release(&ob);
     return res;
 }
-
-/* ------------------------------------------------------------------- module */
 
 static PyMethodDef methods[] = {
     {"palette", py_palette, METH_VARARGS,

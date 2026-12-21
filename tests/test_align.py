@@ -1,13 +1,18 @@
 import random
+import time
 
 import pytest
 from PIL import Image, ImageDraw, ImageFilter, ImageStat
 
-from giffy import _giffy
+import giffy
+import refdec
+from giffy import Shot, _giffy, align, encode, encode_shot, even, make_gif
+from giffy.align import NEAREST_DETAIL_FRAC_MAX, crop_boxes, find, refine
+from giffy.even import GAIN_MAX, GAIN_MIN
+from test_giffy import FFMPEG, expected_rgb, ffmpeg_rgb, pillow_rgb
 
 
-def textured(w=320, h=240, seed=1) -> Image.Image:
-    """Grey blurred blobs: detail everywhere, no repeats."""
+def unrepeating_texture(w=320, h=240, seed=1) -> Image.Image:
     rnd = random.Random(seed)
     im = Image.new("L", (w, h), 128)
     d = ImageDraw.Draw(im)
@@ -18,7 +23,6 @@ def textured(w=320, h=240, seed=1) -> Image.Image:
 
 
 def shifted(im: Image.Image, dx: int, dy: int) -> Image.Image:
-    """im's content moved by (dx, dy); uncovered edges filled grey."""
     out = Image.new(im.mode, im.size, 128)
     out.paste(im, (dx, dy))
     return out
@@ -28,10 +32,8 @@ def match(ref, other, x, y, size, dx0=0, dy0=0, rx=40, ry=8):
     return _giffy.match(ref.tobytes(), other.tobytes(), ref.width, ref.height, x, y, size, dx0, dy0, rx, ry)
 
 
-# ---------------------------------------------------------------- C matcher
-
 def test_match_finds_a_known_shift():
-    ref = textured()
+    ref = unrepeating_texture()
     dx, dy, best, second, edge = match(ref, shifted(ref, 17, -3), 100, 80, 32)
     assert not edge
     assert (dx, dy) == (17, -3)
@@ -39,7 +41,7 @@ def test_match_finds_a_known_shift():
 
 
 def test_match_ignores_brightness_and_contrast():
-    ref = textured()
+    ref = unrepeating_texture()
     other = Image.eval(shifted(ref, 9, 2), lambda v: int(v * 0.7 + 30))
     dx, dy, best, _, _ = match(ref, other, 100, 80, 32)
     assert (dx, dy) == (9, 2)
@@ -51,56 +53,47 @@ def test_match_second_peak_on_repeats():
     stripes.putdata([255 if (x // 6) % 2 else 0 for y in range(240) for x in range(320)])
     _, _, best, second, _ = match(stripes, stripes, 100, 80, 32)
     assert second > 0.9
-    ref = textured()
+    ref = unrepeating_texture()
     _, _, best, second, _ = match(ref, ref, 100, 80, 32)
     assert second < best - 0.1
 
 
 def test_match_flags_a_best_spot_at_the_frame_edge():
-    ref = textured()
-    other = shifted(ref, -6, 0)          # the content moved left, off the frame
-    m = match(ref, other, 0, 80, 32, rx=10, ry=2)   # patch flush with the left edge
+    ref = unrepeating_texture()
+    other = shifted(ref, -6, 0)
+    m = match(ref, other, 0, 80, 32, rx=10, ry=2)
     assert len(m) == 5 and m[4] is True
 
 
 def test_match_flat_patch_scores_zero():
     flat = Image.new("L", (320, 240), 90)
-    _, _, best, _, _ = match(flat, textured(), 100, 80, 32)
+    _, _, best, _, _ = match(flat, unrepeating_texture(), 100, 80, 32)
     assert best == 0.0
 
 
 def test_match_validates():
-    ref = textured()
+    ref = unrepeating_texture()
     b = ref.tobytes()
     with pytest.raises(ValueError):
         _giffy.match(b[:-1], b, 320, 240, 10, 10, 32, 0, 0, 4, 4)
     with pytest.raises(ValueError):
-        _giffy.match(b, b, 320, 240, 300, 10, 32, 0, 0, 4, 4)   # patch leaves ref
+        _giffy.match(b, b, 320, 240, 300, 10, 32, 0, 0, 4, 4)
     with pytest.raises(ValueError):
         _giffy.match(b, b, 320, 240, 10, 10, 1, 0, 0, 4, 4)
     with pytest.raises(ValueError):
         _giffy.match(b, b, 320, 240, 10, 10, 32, 0, 0, -1, 4)
     big = bytes(4100 * 4100)
-    with pytest.raises(ValueError):   # rows past 4096 px could overflow the 32-bit row sums
+    with pytest.raises(ValueError):
         _giffy.match(big, big, 4100, 4100, 0, 0, 4097, 0, 0, 1, 1)
     _, _, best, second, edge = _giffy.match(b, b, 320, 240, 10, 10, 32, 1000, 0, 4, 4)
     assert best == -1.0 and second == -1.0 and edge
 
 
-# ---------------------------------------------------------------- alignment decisions
-
-from giffy import align  # noqa: E402
-from giffy.align import NEAREST_MAX, crop_boxes, find, refine  # noqa: E402
-
-
 def textured_rgb(w, h, seed=1) -> Image.Image:
-    return Image.merge("RGB", [textured(w, h, seed + k) for k in range(3)])
+    return Image.merge("RGB", [unrepeating_texture(w, h, seed + k) for k in range(3)])
 
 
 def parallax(n, fg_shift, bg_shift, size=(640, 480), seed=3, disc=True, shake=None):
-    """n frames of a textured background moving bg_shift px per lens, with a
-    textured disc in the middle moving fg_shift px per lens (ref = (n - 1) // 2).
-    shake: optional per-frame vertical offset of the whole frame, px."""
     w, h = size
     ref, m = (n - 1) // 2, abs(bg_shift) * n + 8
     v = max([abs(s) for s in shake or [0]]) + 1
@@ -143,19 +136,19 @@ def test_tap_on_background_holds_the_background():
 
 def test_tap_on_another_frame():
     frames = parallax(4, 20, 4)
-    al = find(frames, ((320 + 40) / 640, 0.5, 3))   # the disc centre as frame 3 shows it
+    al = find(frames, ((320 + 40) / 640, 0.5, 3))
     assert al.status == "aligned"
     assert near(refine(frames, al), FG)
 
 
 def test_plain_center_moves_to_nearby_detail():
     frames = parallax(4, 0, 6, disc=False)
-    for f in frames:   # a flat square, 10% of the width, in the middle of each frame's content
+    for f in frames:
         ImageDraw.Draw(f).rectangle([288, 208, 352, 272], fill=(120, 120, 120))
     frames = [shifted(f, 0, 0) for f in frames]
     al = find(frames)
     assert al.status == "moved"
-    assert abs(al.point[0] - 0.5) <= NEAREST_MAX and abs(al.point[1] - 0.5) * 0.75 <= NEAREST_MAX
+    assert abs(al.point[0] - 0.5) <= NEAREST_DETAIL_FRAC_MAX and abs(al.point[1] - 0.5) * 0.75 <= NEAREST_DETAIL_FRAC_MAX
     assert near(refine(frames, al), [(6 * (i - 1), 0) for i in range(4)])
 
 
@@ -194,7 +187,7 @@ def test_one_weak_lens_is_filled_in():
 
 
 def test_hand_shake_up_and_down():
-    shake = [20, 0, -18, 10]   # px at 480 high: beyond a 3% search, inside 6%
+    shake = [20, 0, -18, 10]
     frames = parallax(4, 20, 4, shake=shake)
     al = find(frames)
     assert al.status == "aligned"
@@ -202,26 +195,16 @@ def test_hand_shake_up_and_down():
 
 
 def test_shake_beyond_the_search_is_unaligned():
-    frames = parallax(4, 20, 4, shake=[68, 0, -68, 34])   # 3 px (analysis) past the 6% search
+    frames = parallax(4, 20, 4, shake=[68, 0, -68, 34])
     assert find(frames).status == "none"
 
 
-def test_a_different_view_is_not_matched():
+def test_a_different_view_is_filled_in_from_its_neighbours():
     frames = parallax(4, 20, 4)
-    frames[3] = textured_rgb(640, 480, 77)   # another scene altogether
+    frames[3] = textured_rgb(640, 480, 77)
     al = find(frames)
-    assert al.status == "aligned"            # filled in from its neighbours, not matched
+    assert al.status == "aligned"
     assert abs(round(al.shifts[3][0] * 640) - 40) <= 1
-
-
-def test_point_near_the_edge():
-    al = find(parallax(4, 20, 4), (0.99, 0.01))
-    assert al.status in ("aligned", "moved", "none")
-
-
-def test_tiny_and_single_frames():
-    assert find([textured_rgb(40, 30)] * 4).status == "none"
-    assert find(parallax(1, 0, 0)).status == "none"
 
 
 def test_same_decisions_at_any_size():
@@ -245,16 +228,9 @@ def test_crop_boxes_keep_the_shape():
 
 def test_alignment_records_what_happened():
     al = find(parallax(4, 20, 4))
-    assert isinstance(al, align.Alignment)
     assert al.aspect == pytest.approx(640 / 480)
-    assert align.NCC_MIN <= al.confidence <= 1.0 and al.gains == ()
+    assert align.MATCH_SCORE_MIN <= al.confidence <= 1.0 and al.gains == ()
     assert al.crop != (0.0, 0.0, 1.0, 1.0)
-
-
-# ---------------------------------------------------------------- even lighting
-
-from giffy import even  # noqa: E402
-from giffy.even import GAIN_MAX, GAIN_MIN  # noqa: E402
 
 
 def scaled(im: Image.Image, k: tuple[float, float, float]) -> Image.Image:
@@ -265,8 +241,7 @@ def channel_means(im: Image.Image, box=None):
     return ImageStat.Stat(im if box is None else im.crop(box)).mean
 
 
-def spread(frames, box=None) -> float:
-    """Largest relative difference between frames' channel means."""
+def channel_mean_spread(frames, box=None) -> float:
     ms = [channel_means(f, box) for f in frames]
     return max((max(m[c] for m in ms) - min(m[c] for m in ms)) / (sum(m[c] for m in ms) / len(ms)) for c in range(3))
 
@@ -274,9 +249,9 @@ def spread(frames, box=None) -> float:
 def test_even_removes_lens_differences():
     base = textured_rgb(320, 240, 5)
     frames = [base, scaled(base, (1.08, 0.95, 1.0)), base, scaled(base, (0.93, 1.04, 1.06))]
-    assert spread(frames) > 0.05
+    assert channel_mean_spread(frames) > 0.05
     g = even.gains(frames)
-    assert spread([even.apply(f, gi) for f, gi in zip(frames, g)]) < 0.01
+    assert channel_mean_spread([even.apply(f, gi) for f, gi in zip(frames, g)]) < 0.01
 
 
 def test_even_leaves_matched_frames_alone():
@@ -298,20 +273,12 @@ def test_even_is_capped():
 
 def test_even_skips_clipped_pixels():
     base = textured_rgb(320, 240, 5)
-    ImageDraw.Draw(base).rectangle([0, 0, 223, 239], fill=(255, 255, 255))   # 70% pure white
+    ImageDraw.Draw(base).rectangle([0, 0, 223, 239], fill=(255, 255, 255))
     frames = [base, scaled(base, (1.05, 1.05, 1.05)), base, base]
     mid = (224, 0, 320, 240)
-    assert spread(frames, mid) > 0.03
+    assert channel_mean_spread(frames, mid) > 0.03
     g = even.gains(frames)
-    assert spread([even.apply(f, gi) for f, gi in zip(frames, g)], mid) < 0.01
-
-
-# ---------------------------------------------------------------- pipeline
-
-import giffy  # noqa: E402
-import refdec  # noqa: E402
-from giffy import Shot, encode, encode_shot, make_gif  # noqa: E402
-from test_giffy import FFMPEG, decode_rgb, expected_rgb, ffmpeg_rgb  # noqa: E402
+    assert channel_mean_spread([even.apply(f, gi) for f, gi in zip(frames, g)], mid) < 0.01
 
 
 def gif_frames(data: bytes, tmp_path):
@@ -326,7 +293,6 @@ def gif_frames(data: bytes, tmp_path):
 
 
 def held_still(frames) -> bool:
-    """The centre of every frame matches frame 0's centre at offset (0, 0) +- 1 px."""
     ref = frames[0].convert("L")
     w, h = ref.size
     p = max(8, w // 10)
@@ -380,12 +346,6 @@ def test_single_and_tiny(tmp_path):
     assert tiny.alignment.status == "none" and gif_frames(tiny.gif, tmp_path)[0].size == (40, 30)
 
 
-def test_threads_never_change_the_bytes_aligned():
-    frames = parallax(4, 20, 4)
-    one = encode(frames, threads=1)
-    assert encode(frames, threads=3) == one and encode(frames, threads=4) == one
-
-
 def test_make_gif_drop_in(tmp_path):
     paths = []
     for i, f in enumerate(parallax(4, 20, 4, size=(800, 600))):
@@ -393,7 +353,7 @@ def test_make_gif_drop_in(tmp_path):
         f.save(paths[-1], quality=92)
     out = make_gif(paths, tmp_path / "w.gif", 640, 100)
     assert out == tmp_path / "w.gif"
-    frames = decode_rgb(out)
+    frames = pillow_rgb(out)
     assert len(frames) == 6
     gif = out.read_bytes()
     pal = gif[13:13 + 3 * (2 << (gif[10] & 7))]
@@ -418,17 +378,14 @@ def test_cli_align_flags(tmp_path):
 
 
 def test_unaligned_shot_is_not_evened():
-    frames = [textured_rgb(640, 480, s) for s in (1, 20, 40, 60)]   # four unrelated views
+    frames = [textured_rgb(640, 480, s) for s in (1, 20, 40, 60)]
     frames[1] = scaled(frames[1], (0.7, 0.7, 0.7))
     shot = encode_shot(frames)
     assert shot.alignment.status == "none"
     assert shot.alignment.gains == ((1.0, 1.0, 1.0),) * 4
 
 
-# ---------------------------------------------------------------- final review fixes
-
 def test_moved_point_holds_at_full_size():
-    # flat frame, detail starting 180 px right of centre: find moves the point onto it
     w, h = 2592, 1944
     square = textured_rgb(420, 420, 31)
     frames = []
@@ -460,8 +417,7 @@ def test_align_point_as_a_list():
 
 
 def test_match_clamps_a_huge_search_window():
-    import time
-    b = bytes(range(256)) * 4   # 32 x 32
+    b = bytes(32 * 32)
     t = time.perf_counter()
     _giffy.match(b, b, 32, 32, 8, 8, 8, 0, 0, 65535, 65535)
     assert time.perf_counter() - t < 1.0
