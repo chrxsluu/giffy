@@ -134,7 +134,9 @@ What they cover:
 - **Lighting:** known lens colour differences are removed without changing the overall look.
 - **Modes:** normal plays once in order, and loop's exact output bytes are pinned for two shots (on macOS with Pillow 13.0.0).
 
-The suite also passes under AddressSanitizer and UBSan (clang on macOS, gcc on Linux), and on Python 3.11 with Pillow 9.4 (Raspberry Pi OS Bookworm's versions).
+GitHub Actions runs the suite on every pull request: Linux with Python 3.11 and Pillow 9.4, Linux with the newest Pillow, and macOS with Pillow 13.0.0, where the exact output bytes are checked too.
+
+The suite also passes under AddressSanitizer and UBSan (clang on macOS, gcc on Linux). Python 3.11 with Pillow 9.4 is what Raspberry Pi OS Bookworm ships.
 
 ## Layout
 
