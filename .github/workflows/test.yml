@@ -1,0 +1,38 @@
+name: test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, python: "3.11", pillow: "pillow==9.4.0" }
+          - { os: ubuntu-latest, python: "3.13", pillow: "pillow" }
+          - { os: macos-latest, python: "3.13", pillow: "pillow==13.0.0" }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - if: runner.os == 'macOS'
+        run: brew install ffmpeg
+      - run: pip install "${{ matrix.pillow }}" pytest .
+      - run: python -m pytest -q -rs | tee pytest.txt
+        shell: bash
+      - name: Fail if the exact-bytes test was skipped
+        if: runner.os == 'macOS'
+        run: "! grep 'SKIPPED.*hashes were recorded' pytest.txt"
