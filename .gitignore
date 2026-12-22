@@ -6,3 +6,5 @@ dist/
 .venv/
 .claude/
 bench/out/
+.coverage
+.coverage.*
