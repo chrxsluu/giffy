@@ -17,7 +17,7 @@ jobs:
         include:
           - { os: ubuntu-latest, python: "3.11", pillow: "pillow==9.4.0" }
           - { os: ubuntu-latest, python: "3.13", pillow: "pillow" }
-          - { os: macos-15, python: "3.13", pillow: "pillow==13.0.0" }
+          - { os: macos-latest, python: "3.13", pillow: "pillow==13.0.0" }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:

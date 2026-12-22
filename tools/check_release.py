@@ -18,29 +18,30 @@ class NotReady(Exception):
     pass
 
 
-def numbers(version: str) -> tuple[int, ...] | None:
-    return tuple(map(int, version.split("."))) if re.fullmatch(r"\d+\.\d+\.\d+", version) else None
+def numbers(tag: str) -> tuple[int, ...] | None:
+    match = re.fullmatch(r"v([0-9]+)\.([0-9]+)\.([0-9]+)", tag)
+    return tuple(map(int, match.groups())) if match else None
 
 
 def changelog_section(changelog: str, version: str) -> list[str]:
     found = re.search(rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)", changelog, re.M | re.S)
     lines = found[1].splitlines() if found else []
-    return [line for line in lines if line.strip() and not re.match(r"\[[^\]]+\]: https?://", line)]
+    return [line for line in lines if line.strip() and not re.match(r"\[[^\]]+\]: https?://\S+$", line)]
 
 
 def check(pyproject: str, lock: str, readme: str, changelog: str, tags) -> tuple[str, str]:
     version = tomllib.loads(pyproject)["project"]["version"]
     tag = f"v{version}"
-    if not numbers(version):
+    if not numbers(tag):
         raise NotReady(f"version {version} must be x.y.z")
-    newest = max((t for t in tags if numbers(t[1:])), key=lambda t: numbers(t[1:]), default=None)
-    if newest and numbers(version) <= numbers(newest[1:]):
+    newest = max(filter(numbers, tags), key=numbers, default=None)
+    if newest and numbers(tag) <= numbers(newest):
         raise NotReady(f"{tag} is not newer than {newest}. Raise version in pyproject.toml")
     if next(p["version"] for p in tomllib.loads(lock)["package"] if p["name"] == "giffy") != version:
         raise NotReady("uv.lock has another giffy version. Run uv lock")
-    installs = re.findall(r"github\.com/chrxsluu/giffy(?:\.git)?@([^\s\"'`]+)", readme)
-    if set(installs) != {tag}:
-        raise NotReady(f"README.md must install giffy@{tag}, found {', '.join(installs) or 'no install command'}")
+    installed = re.findall(r"git\+\S*?chrxsluu/giffy(?:\.git)?(?:@([\w.-]*\w))?", readme)
+    if set(installed) != {tag}:
+        raise NotReady(f"README.md must install giffy@{tag} everywhere, found {[ref or 'no version' for ref in installed]}")
     notes = changelog_section(changelog, version)
     if not notes:
         raise NotReady(f"CHANGELOG.md has no section for {version}")

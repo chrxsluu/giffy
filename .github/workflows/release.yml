@@ -22,6 +22,7 @@ jobs:
           persist-credentials: false
       - name: Version, lock file, install commands and changelog are ready
         id: release
+        shell: bash
         run: git ls-remote --tags origin | python3 tools/check_release.py >> "$GITHUB_OUTPUT"
 
   test:
