@@ -127,8 +127,8 @@ def encode_shot(images: Sequence[Source], width: int | None = None, delay_ms: in
     width: None keeps the photos' size; else the finished GIF is this many px wide.
     order: playback order as frame indexes; None = the mode's (1-2-3-4, or 1-2-3-4-3-2).
     lossy: to make the file smaller, a pixel may take a palette colour up to this
-    much further from its true colour (RGB distance) than the nearest one is;
-    0 = best quality. Shots with <= `colors` colours are always stored exactly.
+    much further (RGB distance) from its dithered target colour than the nearest
+    one is; 0 = best quality. Shots with <= `colors` colours are always stored exactly.
     align: the point to hold still, (x, y) as fractions of the middle frame or
     (x, y, frame) for a point seen in another frame; an Alignment from an
     earlier call (e.g. the preview) to reuse; or None to leave frames as shot.
