@@ -15,6 +15,7 @@ While the version starts with 0, a MINOR bump may also break callers. The notes 
 ## [0.1.2] - 2026-12-21
 
 - docs: `encode_shot` now says exactly what `lossy` limits: how much further from its dithered target colour a pixel may go to make the file smaller.
+- chore: the internals are tidied, with clearer names, smaller functions and no duplicate tests. The GIFs are byte-for-byte the same.
 - chore: every pull request is tested on Linux and macOS, with the oldest and the newest supported Pillow.
 - chore: releases start from a **Run workflow** button on GitHub, which creates the version tag and the release. `tools/release.sh` is gone.
 
