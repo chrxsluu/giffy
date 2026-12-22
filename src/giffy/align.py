@@ -1,10 +1,3 @@
-"""Line the photos up on one point: find the shift of each frame, then crop.
-
-Every decision (is there detail, is it a repeating pattern, where is the nearest
-detail, is the match good, fill in a weak lens) is made on ANALYSIS_W-wide luma
-copies, so the answer doesn't depend on the output size. refine() then sharpens
-the shifts at the frames' own size without deciding anything.
-"""
 from __future__ import annotations
 
 import math
@@ -14,16 +7,16 @@ from PIL import Image, ImageStat
 
 from . import _giffy
 
-ANALYSIS_W = 320      # decisions are made on a luma copy this wide (or the frame's width, if smaller)
-PATCH = 0.10          # patch side, fraction of analysis width (32 px)
-SEARCH_X = 0.12       # sideways search, fraction of width, each way, per lens step from the reference
-SEARCH_Y = 0.06       # up-down search, fraction of height, each way (mounting slop, hand shake)
-NCC_MIN = 0.85        # a match is good if its score is at least this (true matches score ~0.98)...
-UNIQUE_MIN = 0.08     # ...and beats the best score elsewhere (> PATCH/4 away) by at least this
-DETAIL_MIN = 5.0      # luma standard deviation a patch needs to count as detailed
-REPEAT_MAX = 0.90     # a patch whose self-match has a second peak this high is a repeating pattern
-NEAREST_MAX = 0.15    # nearest-detail search radius, fraction of width
-REFINE_PATCH = 128    # refine() matches on copies reduced until its patch is at most this, px
+ANALYSIS_WIDTH = 320
+PATCH_SIDE_FRAC = 0.10
+SEARCH_X_FRAC_PER_LENS = 0.12
+SEARCH_Y_FRAC = 0.06
+MATCH_SCORE_MIN = 0.85
+MATCH_LEAD_MIN = 0.08
+DETAIL_STDDEV_MIN = 5.0
+SELF_MATCH_SECOND_PEAK_MAX = 0.90
+NEAREST_DETAIL_FRAC_MAX = 0.15
+REFINE_PATCH_MAX_PX = 128
 
 CENTER = (0.5, 0.5)
 
@@ -40,62 +33,56 @@ class Alignment:
     gains: tuple[tuple[float, float, float], ...] = ()   # per-frame lighting gains; () = no evening
 
 
-class _Luma:
-    """One frame as analysis-size luma bytes."""
-
+class _AnalysisLuma:
     def __init__(self, im: Image.Image):
         self.im = im
         self.w, self.h = im.size
         self.buf = im.tobytes()
 
 
-def small(frame: Image.Image) -> Image.Image:
-    """The frame as an ANALYSIS_W-wide RGB copy (or the frame, if it's no wider)."""
+def analysis_copy(frame: Image.Image) -> Image.Image:
     w, h = frame.size
-    aw = min(ANALYSIS_W, w)
+    aw = min(ANALYSIS_WIDTH, w)
     ah = max(1, round(h * aw / w))
     if (aw, ah) == (w, h):
         return frame
-    k = min(w // aw, h // ah)   # a fast whole-number shrink first, then the exact size
-    f = frame.reduce(k) if k > 1 else frame
+    whole_shrink = min(w // aw, h // ah)
+    f = frame.reduce(whole_shrink) if whole_shrink > 1 else frame
     return f.resize((aw, ah), Image.Resampling.BOX)
 
 
-def _analysis(frames: list[Image.Image], smalls=None) -> list[_Luma]:
-    return [_Luma(s.convert("L")) for s in (smalls or [small(f) for f in frames])]
+def _analysis(frames: list[Image.Image], smalls=None) -> list[_AnalysisLuma]:
+    return [_AnalysisLuma(s.convert("L")) for s in (smalls or [analysis_copy(f) for f in frames])]
 
 
-def _patch(lum: _Luma, cx: float, cy: float, p: int) -> tuple[int, int]:
-    """Top-left of the p x p patch centred near (cx, cy), kept inside the frame."""
+def _patch_corner_near(lum: _AnalysisLuma, cx: float, cy: float, p: int) -> tuple[int, int]:
     x = min(max(round(cx - p / 2), 0), lum.w - p)
     y = min(max(round(cy - p / 2), 0), lum.h - p)
     return x, y
 
 
-def _match(a: _Luma, b: _Luma, x: int, y: int, p: int, rx: int, ry: int):
+def _match(a: _AnalysisLuma, b: _AnalysisLuma, x: int, y: int, p: int, rx: int, ry: int):
     return _giffy.match(a.buf, b.buf, a.w, a.h, x, y, p, 0, 0, rx, ry)
 
 
-def _usable(lum: _Luma, x: int, y: int, p: int, rx: int, ry: int) -> bool:
-    """Detailed, and not a repeating pattern."""
-    if ImageStat.Stat(lum.im.crop((x, y, x + p, y + p))).stddev[0] < DETAIL_MIN:
+def _has_unique_detail(lum: _AnalysisLuma, x: int, y: int, p: int, rx: int, ry: int) -> bool:
+    if ImageStat.Stat(lum.im.crop((x, y, x + p, y + p))).stddev[0] < DETAIL_STDDEV_MIN:
         return False
-    return _match(lum, lum, x, y, p, rx, ry)[3] <= REPEAT_MAX
+    return _match(lum, lum, x, y, p, rx, ry)[3] <= SELF_MATCH_SECOND_PEAK_MAX
 
 
-def _detail_near(lum: _Luma, cx: float, cy: float, p: int, rx: int, ry: int):
-    """(x, y, moved) of the first usable patch at or around (cx, cy), or None."""
-    x, y = _patch(lum, cx, cy, p)
-    if _usable(lum, x, y, p, rx, ry):
+def _nearest_detail(lum: _AnalysisLuma, cx: float, cy: float, p: int, rx: int, ry: int):
+    x, y = _patch_corner_near(lum, cx, cy, p)
+    if _has_unique_detail(lum, x, y, p, rx, ry):
         return x, y, False
-    k, limit = 1, NEAREST_MAX * lum.w
+    k, limit = 1, NEAREST_DETAIL_FRAC_MAX * lum.w
     while k * p / 2 <= limit:
         r = k * p / 2
         m = max(8, round(2 * math.pi * r / (p / 2)))
-        for j in range(m):   # clockwise from the top
+        for j in range(m):
             a = 2 * math.pi * j / m
-            x, y = _patch(lum, cx + r * math.sin(a), cy - r * math.cos(a), p)
-            if _usable(lum, x, y, p, rx, ry):
+            x, y = _patch_corner_near(lum, cx + r * math.sin(a), cy - r * math.cos(a), p)
+            if _has_unique_detail(lum, x, y, p, rx, ry):
                 return x, y, True
         k += 1
     return None
@@ -106,13 +93,24 @@ def _none(n: int, ref: int, aspect: float, point=CENTER) -> Alignment:
                      "none", 0.0)
 
 
-def find(frames: list[Image.Image], at: tuple = CENTER, smalls: list[Image.Image] | None = None) -> Alignment:
-    """Where each frame has to move so the point at `at` holds still.
+def _is_reliable(match) -> bool:
+    _, _, score, runner_up, borders_off_frame = match
+    return score >= MATCH_SCORE_MIN and score - runner_up >= MATCH_LEAD_MIN and not borders_off_frame
 
-    frames: upright RGB images, all the same size. at: (x, y) as fractions of
-    the reference frame, or (x, y, frame) for a point seen in another frame.
-    smalls: small(f) for each frame, if the caller already made them.
-    """
+
+def _shift_from_evenly_spaced_neighbours(shifts: dict[int, tuple[int, int]], lens: int, ref: int):
+    steps = [i - ref for i in shifts if i != ref]
+    fit = []
+    for axis in (0, 1):
+        seen = [shifts[i][axis] for i in shifts if i != ref]
+        per_step = sum(a * b for a, b in zip(seen, steps)) / sum(a * a for a in steps)
+        if any(abs(v - per_step * s) > max(2, 0.25 * abs(per_step)) for v, s in zip(seen, steps)):
+            return None
+        fit.append(per_step)
+    return tuple(round(f * (lens - ref)) for f in fit)
+
+
+def find(frames: list[Image.Image], at: tuple = CENTER, smalls: list[Image.Image] | None = None) -> Alignment:
     n = len(frames)
     ref = (n - 1) // 2
     w, h = frames[0].size
@@ -121,48 +119,42 @@ def find(frames: list[Image.Image], at: tuple = CENTER, smalls: list[Image.Image
         return _none(n, ref, aspect)
     lum = _analysis(frames, smalls)
     aw, ah = lum[0].w, lum[0].h
-    p = round(PATCH * ANALYSIS_W)
-    if aw < 2 * p or ah < 2 * p:   # too small for one patch with room around it
+    p = round(PATCH_SIDE_FRAC * ANALYSIS_WIDTH)
+    if min(aw, ah) < 2 * p:
         return _none(n, ref, aspect)
     src = at[2] if len(at) > 2 else ref
     if not 0 <= src < n:
         raise ValueError(f"frame {src} is not in this shot")
-    ry = max(1, round(SEARCH_Y * ah))
-    rx = lambda steps: max(1, round(SEARCH_X * aw * steps))  # noqa: E731
-    good = lambda m: m[2] >= NCC_MIN and m[2] - m[3] >= UNIQUE_MIN and not m[4]  # noqa: E731
+    ry = max(1, round(SEARCH_Y_FRAC * ah))
 
-    hit = _detail_near(lum[src], at[0] * aw, at[1] * ah, p, rx(1), ry)
+    def rx(lens_steps: int) -> int:
+        return max(1, round(SEARCH_X_FRAC_PER_LENS * aw * lens_steps))
+
+    hit = _nearest_detail(lum[src], at[0] * aw, at[1] * ah, p, rx(1), ry)
     if hit is None:
         return _none(n, ref, aspect, at[:2])
     x, y, moved = hit
-    if src != ref:   # the same spot in the reference frame
+    if src != ref:
         m = _match(lum[src], lum[ref], x, y, p, rx(abs(src - ref)), ry)
-        if not good(m):
+        if not _is_reliable(m):
             return _none(n, ref, aspect, at[:2])
-        x, y = _patch(lum[ref], x + m[0] + p / 2, y + m[1] + p / 2, p)
+        x, y = _patch_corner_near(lum[ref], x + m[0] + p / 2, y + m[1] + p / 2, p)
 
     shifts, scores, bad = {ref: (0, 0)}, [], []
     for i in range(n):
         if i == ref:
             continue
         m = _match(lum[ref], lum[i], x, y, p, rx(abs(i - ref)), ry)
-        if good(m):
+        if _is_reliable(m):
             shifts[i] = (m[0], m[1])
             scores.append(m[2])
         else:
             bad.append(i)
-    if bad:   # all or nothing: fill in one weak lens from its evenly spaced neighbours
-        if len(bad) > 1 or n < 3:
+    if bad:
+        filled = _shift_from_evenly_spaced_neighbours(shifts, bad[0], ref) if len(bad) == 1 and n >= 3 else None
+        if filled is None:
             return _none(n, ref, aspect, at[:2])
-        t = [i - ref for i in shifts if i != ref]
-        fit = []
-        for axis in (0, 1):
-            s = [shifts[i][axis] for i in shifts if i != ref]
-            step = sum(a * b for a, b in zip(s, t)) / sum(a * a for a in t)
-            if any(abs(v - step * ti) > max(2, 0.25 * abs(step)) for v, ti in zip(s, t)):
-                return _none(n, ref, aspect, at[:2])
-            fit.append(step)
-        shifts[bad[0]] = tuple(round(f * (bad[0] - ref)) for f in fit)
+        shifts[bad[0]] = filled
 
     px = [shifts[i] for i in range(n)]
     l, t, r, b = crop_boxes((aw, ah), px)[ref]
@@ -171,44 +163,39 @@ def find(frames: list[Image.Image], at: tuple = CENTER, smalls: list[Image.Image
 
 
 def _match_near(a: Image.Image, b: Image.Image, x: int, y: int, p: int, dx0: int, dy0: int, r: int, k: int):
-    """(dx, dy) in full pixels of the p x p patch at (x, y) of a, found in b within
-    dx0, dy0 +- r * k, matched on k-times reduced copies of just that region;
-    None unless the match is good."""
     w, h = a.size
     ml = min(x // k, math.ceil((x - (x + min(0, dx0) - (r + 1) * k)) / k))
     mt = min(y // k, math.ceil((y - (y + min(0, dy0) - (r + 1) * k)) / k))
-    left, top = x - ml * k, y - mt * k   # patch lands on whole reduced pixels
+    grid_left, grid_top = x - ml * k, y - mt * k
     right = min(w, x + max(0, dx0) + (r + 1) * k + p)
     bottom = min(h, y + max(0, dy0) + (r + 1) * k + p)
-    right, bottom = left + (right - left) // k * k, top + (bottom - top) // k * k
+    right, bottom = grid_left + (right - grid_left) // k * k, grid_top + (bottom - grid_top) // k * k
     pk = p // k
-    if pk < 2 or (right - left) // k < ml + pk or (bottom - top) // k < mt + pk:
+    if pk < 2 or (right - grid_left) // k < ml + pk or (bottom - grid_top) // k < mt + pk:
         return None
-    box = (left, top, right, bottom)
+    box = (grid_left, grid_top, right, bottom)
     ra, rb = a.crop(box).convert("L"), b.crop(box).convert("L")
     if k > 1:
         ra, rb = ra.reduce(k), rb.reduce(k)
     m = _giffy.match(ra.tobytes(), rb.tobytes(), ra.width, ra.height, ml, mt, pk,
                      round(dx0 / k), round(dy0 / k), r, r)
-    if m[2] < NCC_MIN or m[4]:
+    if m[2] < MATCH_SCORE_MIN or m[4]:
         return None
     return m[0] * k, m[1] * k
 
 
 def refine(frames: list[Image.Image], al: Alignment) -> list[tuple[int, int]]:
-    """al's shifts as whole pixels at these frames' size, re-matched locally with a
-    patch covering the same share of the frame as find()'s, coarse to fine. Where a
-    step doesn't match well, the answer so far stands."""
     n = len(frames)
     if al.status == "none":
         return [(0, 0)] * n
     w, h = frames[0].size
-    aw = min(ANALYSIS_W, w)
-    p = min(w, h, max(2, round(round(PATCH * ANALYSIS_W) * w / aw)))
+    aw = min(ANALYSIS_WIDTH, w)
+    p = min(w, h, max(2, round(round(PATCH_SIDE_FRAC * ANALYSIS_WIDTH) * w / aw)))
     x = min(max(round(al.point[0] * w - p / 2), 0), w - p)
     y = min(max(round(al.point[1] * h - p / 2), 0), h - p)
-    k = max(1, math.ceil(p / REFINE_PATCH))
-    r = math.ceil(w / aw) + 1   # find()'s answer is within one analysis pixel
+    k = max(1, math.ceil(p / REFINE_PATCH_MAX_PX))
+    analysis_pixel = math.ceil(w / aw)
+    r = analysis_pixel + 1
     steps = [(k, math.ceil(r / k) + 1), (1, k + 1)] if k > 1 else [(1, r)]
     out = []
     for i in range(n):
@@ -224,8 +211,6 @@ def refine(frames: list[Image.Image], al: Alignment) -> list[tuple[int, int]]:
 
 
 def crop_boxes(size: tuple[int, int], shifts_px: list[tuple[int, int]]) -> list[tuple[int, int, int, int]]:
-    """One PIL box per frame: the largest rectangle of the frames' shape inside
-    the area they share, centred in it, moved by each frame's shift."""
     w, h = size
     left = max(0, max(-sx for sx, _ in shifts_px))
     right = min(w, min(w - sx for sx, _ in shifts_px))

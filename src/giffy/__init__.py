@@ -27,22 +27,21 @@ from typing import Iterable, Sequence, Union
 from PIL import Image
 
 from . import _giffy, even as _even
-from .align import CENTER, Alignment, crop_boxes, find, refine, small
+from .align import CENTER, Alignment, analysis_copy, crop_boxes, find, refine
 
 __all__ = ["Alignment", "CENTER", "MODES", "Shot", "encode", "encode_shot", "make_gif", "wiggle_order"]
 
 Source = Union[str, os.PathLike, Image.Image]
 T = Image.Transpose
-# EXIF orientation -> the transpose that shows the photo upright (as ImageOps.exif_transpose)
-_UPRIGHT = {2: T.FLIP_LEFT_RIGHT, 3: T.ROTATE_180, 4: T.FLIP_TOP_BOTTOM, 5: T.TRANSPOSE,
-            6: T.ROTATE_270, 7: T.TRANSVERSE, 8: T.ROTATE_90}
-_SIDEWAYS = {5, 6, 7, 8}
-LOSSY = 4      # max extra RGB distance a pixel may take to lengthen an LZW match
-STRENGTH = 14  # Floyd-Steinberg error kept, in 16ths: a touch under full cleans flat areas
-CROP_ROOM = 0.85  # aligned shots decode at width / this, so a crop up to 15% needs no upscaling
+_EXIF_TRANSPOSE = {2: T.FLIP_LEFT_RIGHT, 3: T.ROTATE_180, 4: T.FLIP_TOP_BOTTOM, 5: T.TRANSPOSE,
+                   6: T.ROTATE_270, 7: T.TRANSVERSE, 8: T.ROTATE_90}
+_EXIF_SIDEWAYS = {5, 6, 7, 8}
+LOSSY = 4
+DITHER_SIXTEENTHS = 14
+CROP_WITHOUT_UPSCALING = 0.15
 MODES = ("normal", "loop", "shimmy")
-MAX_PIXELS = 50_000_000  # per photo, checked from the header before decoding (48 MP phones fit; lenses are 5 MP)
-BY_MODE = object()  # align default: the centre in shimmy mode, frames as shot otherwise
+MAX_PIXELS = 50_000_000
+ALIGN_BY_MODE = object()
 
 
 @dataclass(frozen=True)
@@ -56,53 +55,49 @@ def wiggle_order(n: int) -> list[int]:
     return list(range(n)) + list(range(n - 2, 0, -1))
 
 
-def _check_pixels(im: Image.Image) -> None:
-    """Refuse empty photos and decompression bombs before anything is decoded."""
+def _reject_empty_or_oversized(im: Image.Image) -> None:
     n = im.width * im.height
     if not 0 < n <= MAX_PIXELS:
         raise ValueError(f"photo is {im.width}x{im.height} = {n} pixels; allowed 1..{MAX_PIXELS}")
 
 
 def _load(src: Source, width: int | None) -> tuple[tuple[int, int], bytes]:
-    """Upright RGB pixels of one photo, `width` px wide (None = as shot)."""
     own = not isinstance(src, Image.Image)
     f = im = Image.open(src) if own else src
     try:
-        _check_pixels(im)
+        _reject_empty_or_oversized(im)
         orient = im.getexif().get(0x0112, 1)
-        w, h = im.size[::-1] if orient in _SIDEWAYS else im.size
+        w, h = im.size[::-1] if orient in _EXIF_SIDEWAYS else im.size
         if width and width != w:
             size = (width, max(1, round(h * width / w)))
-            raw = size[::-1] if orient in _SIDEWAYS else size
+            raw = size[::-1] if orient in _EXIF_SIDEWAYS else size
             if own:
                 im.draft("RGB", raw)  # JPEG: decode at 1/2, 1/4 or 1/8 when that's still big enough
             im = im if im.mode == "RGB" else im.convert("RGB")
             im = im.resize(raw, Image.Resampling.LANCZOS)
         elif im.mode != "RGB":
             im = im.convert("RGB")
-        if orient in _UPRIGHT:
-            im = im.transpose(_UPRIGHT[orient])
+        if orient in _EXIF_TRANSPOSE:
+            im = im.transpose(_EXIF_TRANSPOSE[orient])
         return im.size, im.tobytes()
     finally:
         if own:
             f.close()
 
 
-def _upright(src: Source, width: int | None) -> Image.Image:
-    """Upright RGB copy of one photo, not resized: JPEGs decode at reduced size
-    when that still leaves room to crop and come out `width` px wide."""
+def _load_with_crop_room(src: Source, width: int | None) -> Image.Image:
     own = not isinstance(src, Image.Image)
     f = im = Image.open(src) if own else src
     try:
-        _check_pixels(im)
+        _reject_empty_or_oversized(im)
         orient = im.getexif().get(0x0112, 1)
-        w, h = im.size[::-1] if orient in _SIDEWAYS else im.size
+        w, h = im.size[::-1] if orient in _EXIF_SIDEWAYS else im.size
         if own and width and width < w:
-            tw = min(w, math.ceil(width / CROP_ROOM))
+            tw = min(w, math.ceil(width / (1 - CROP_WITHOUT_UPSCALING)))
             size = (tw, max(1, round(h * tw / w)))
-            im.draft("RGB", size[::-1] if orient in _SIDEWAYS else size)
+            im.draft("RGB", size[::-1] if orient in _EXIF_SIDEWAYS else size)
         im = im.convert("RGB") if im.mode != "RGB" else im.copy()
-        return im.transpose(_UPRIGHT[orient]) if orient in _UPRIGHT else im
+        return im.transpose(_EXIF_TRANSPOSE[orient]) if orient in _EXIF_TRANSPOSE else im
     finally:
         if own:
             f.close()
@@ -114,7 +109,7 @@ def _fits(al: Alignment, n: int, aspect: float) -> bool:
 
 def encode(images: Sequence[Source], width: int | None = None, delay_ms: int = 100,
            order: Iterable[int] | None = None, colors: int = 256, dither: bool = True,
-           lossy: float = LOSSY, threads: int | None = None, align=BY_MODE, even: bool | None = None,
+           lossy: float = LOSSY, threads: int | None = None, align=ALIGN_BY_MODE, even: bool | None = None,
            mode: str = "shimmy") -> bytes:
     """GIF bytes for `images`: encode_shot(...).gif."""
     return encode_shot(images, width, delay_ms, order, colors, dither, lossy, threads, align, even, mode).gif
@@ -122,7 +117,7 @@ def encode(images: Sequence[Source], width: int | None = None, delay_ms: int = 1
 
 def encode_shot(images: Sequence[Source], width: int | None = None, delay_ms: int = 100,
                 order: Iterable[int] | None = None, colors: int = 256, dither: bool = True,
-                lossy: float = LOSSY, threads: int | None = None, align=BY_MODE, even: bool | None = None,
+                lossy: float = LOSSY, threads: int | None = None, align=ALIGN_BY_MODE, even: bool | None = None,
                 mode: str = "shimmy") -> Shot:
     """The GIF for `images` (paths or PIL images), and how it was aligned.
 
@@ -131,8 +126,9 @@ def encode_shot(images: Sequence[Source], width: int | None = None, delay_ms: in
     (order, align, even) override what the mode would pick.
     width: None keeps the photos' size; else the finished GIF is this many px wide.
     order: playback order as frame indexes; None = the mode's (1-2-3-4, or 1-2-3-4-3-2).
-    lossy: 0 = best quality; higher = smaller files (shots with <= `colors`
-    colours are always stored exactly).
+    lossy: to make the file smaller, a pixel may take a palette colour up to this
+    much further (RGB distance) from its dithered target colour than the nearest
+    one is; 0 = best quality. Shots with <= `colors` colours are always stored exactly.
     align: the point to hold still, (x, y) as fractions of the middle frame or
     (x, y, frame) for a point seen in another frame; an Alignment from an
     earlier call (e.g. the preview) to reuse; or None to leave frames as shot.
@@ -156,7 +152,7 @@ def encode_shot(images: Sequence[Source], width: int | None = None, delay_ms: in
     if order is None:
         order = range(len(images)) if mode == "normal" else wiggle_order(len(images))
     order = list(order)
-    if align is BY_MODE:
+    if align is ALIGN_BY_MODE:
         align = CENTER if mode == "shimmy" else None
     if not order or not all(0 <= i < len(images) for i in order):
         raise ValueError(f"order {order} must pick from frames 0..{len(images) - 1}")
@@ -178,11 +174,11 @@ def encode_shot(images: Sequence[Source], width: int | None = None, delay_ms: in
         if align is None and not even:
             loaded = dict(zip(used, ex.map(lambda i: _load(images[i], width), used)))
         else:
-            frames = list(ex.map(lambda i: _upright(images[i], width), used))
+            frames = list(ex.map(lambda i: _load_with_crop_room(images[i], width), used))
             if len({f.size for f in frames}) > 1:
                 raise ValueError(f"photos differ in size: {sorted({f.size for f in frames})}")
             fw, fh = frames[0].size
-            smalls = list(ex.map(small, frames))   # one cheap copy each, for finding and for lighting
+            smalls = list(ex.map(analysis_copy, frames))
             if align is not None:
                 if isinstance(align, Alignment):
                     if not _fits(align, len(frames), fw / fh):
@@ -199,7 +195,7 @@ def encode_shot(images: Sequence[Source], width: int | None = None, delay_ms: in
                 if alignment is not None and alignment.gains:
                     gains = alignment.gains
                 elif alignment is not None and alignment.status == "none":
-                    gains = ((1.0, 1.0, 1.0),) * len(frames)   # unaligned frames may not show the same view
+                    gains = ((1.0, 1.0, 1.0),) * len(frames)
                 else:
                     gains = _even.gains(smalls)
                 frames = list(ex.map(lambda fg: _even.apply(*fg), zip(frames, gains)))
@@ -218,13 +214,13 @@ def encode_shot(images: Sequence[Source], width: int | None = None, delay_ms: in
             raise ValueError(f"{w}x{h} is too big for a GIF (max 65535 a side)")
         pal, exact = _giffy.palette([px for _, px in loaded.values()], w, h, colors)
         bits = max(1, (len(pal) // 3 - 1).bit_length())  # global colour table holds 2**bits colours
-        lut = bytearray(b"\xff\xff") * _giffy.LUT_SIZE    # shared nearest-colour cache, filled lazily
+        lut = bytearray(b"\xff\xff") * _giffy.LUT_SIZE
 
         def frame(i):
             px = loaded[i][1]
             if exact:
                 return _giffy.lzw(_giffy.remap(px, w, h, pal), max(2, bits))
-            return _giffy.encode(px, w, h, pal, lut, max(2, bits), lossy, STRENGTH if dither else 0)
+            return _giffy.encode(px, w, h, pal, lut, max(2, bits), lossy, DITHER_SIXTEENTHS if dither else 0)
 
         data = dict(zip(used, ex.map(frame, used)))
     parts = [b"GIF89a", struct.pack("<HHBBB", w, h, 0xF0 | (bits - 1), 0, 0),
@@ -266,7 +262,7 @@ def main(argv=None) -> None:
     ap.add_argument("--threads", type=int)
     a = ap.parse_args(argv)
     order = range(len(a.images)) if a.forward else None
-    align = BY_MODE
+    align = ALIGN_BY_MODE
     if a.no_align:
         align = None
     elif a.align_at:

@@ -1,12 +1,7 @@
-"""A plain-Python GIF decoder: a third, independent check on the encoder's streams.
-
-decode(gif) -> [(indexes, how_it_ended)] per frame. Strict: a bad code, a stream
-that runs out before EOI, or the wrong pixel count raises.
-"""
 import struct
 
 
-def lzw_decode(data: bytes, min_size: int) -> bytes:
+def strict_lzw_decode(data: bytes, min_size: int) -> bytes:
     clear, eoi = 1 << min_size, (1 << min_size) + 1
     out, pos, acc, bits = bytearray(), 0, 0, 0
     table, size, prev = None, min_size + 1, None
@@ -57,7 +52,7 @@ def decode(gif: bytes) -> list[bytes]:
         p += 1
         if b == 0x3B:
             return frames
-        if b == 0x21:  # extension: skip its sub-blocks
+        if b == 0x21:  # GIF extension: sub-blocks, each led by its length
             p += 1
             while gif[p]:
                 p += gif[p] + 1
@@ -74,7 +69,7 @@ def decode(gif: bytes) -> list[bytes]:
             data += gif[p + 1:p + 1 + gif[p]]
             p += gif[p] + 1
         p += 1
-        idx = lzw_decode(bytes(data), min_size)
+        idx = strict_lzw_decode(bytes(data), min_size)
         if len(idx) != fw * fh:
             raise ValueError(f"frame has {len(idx)} pixels, wants {fw * fh}")
         frames.append(idx)

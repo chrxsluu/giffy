@@ -5,10 +5,9 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).parent))
-import bench  # noqa: E402
-import giffy  # noqa: E402
-from giffy import _giffy, _load  # noqa: E402
+import bench
+import giffy
+from giffy import _giffy, _load
 
 paths = sorted(Path(sys.argv[1]).glob("*.jpg")) if len(sys.argv) > 1 else bench.synthetic()
 for width in bench.WIDTHS:
@@ -25,17 +24,17 @@ for width in bench.WIDTHS:
             ts["palette"].append(time.perf_counter() - t)
             lut = bytearray(b"\xff\xff") * _giffy.LUT_SIZE
             t = time.perf_counter()
-            list(ex.map(lambda b: _giffy.encode(b, w, h, pal, lut, 8, giffy.LOSSY, giffy.STRENGTH), fr))
+            list(ex.map(lambda b: _giffy.encode(b, w, h, pal, lut, 8, giffy.LOSSY, giffy.DITHER_SIXTEENTHS), fr))
             ts["frames (parallel)"].append(time.perf_counter() - t)
             lut = bytearray(b"\xff\xff") * _giffy.LUT_SIZE
             for k in ("one frame cold", "one frame warm"):
                 t = time.perf_counter()
-                _giffy.encode(fr[0], w, h, pal, lut, 8, giffy.LOSSY, giffy.STRENGTH)
+                _giffy.encode(fr[0], w, h, pal, lut, 8, giffy.LOSSY, giffy.DITHER_SIXTEENTHS)
                 ts[k].append(time.perf_counter() - t)
         t = time.perf_counter()
         giffy.encode(paths, width, align=None, even=False)
-        t_off = time.perf_counter() - t
+        t_unaligned = time.perf_counter() - t
         t = time.perf_counter()
         giffy.encode(paths, width)
-        ts["align + even"].append(time.perf_counter() - t - t_off)   # what aligning adds to a whole encode
+        ts["align + even"].append(time.perf_counter() - t - t_unaligned)
     print(f"{w}x{h}:", {k: round(statistics.median(v) * 1000, 1) for k, v in ts.items()})

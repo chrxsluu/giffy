@@ -132,7 +132,7 @@ What they cover:
 - **The encoder:** sizes from 1×1 to 25 MP, every LZW code size, lossless small palettes, lossy colour fidelity, EXIF orientation, resizing, thread-count determinism, bad arguments and randomised shots.
 - **Alignment:** generated shots with known shifts, covering foreground vs background, taps on other frames, plain spots, flat and dark shots, repeating patterns, a weak lens and taps at the frame edge.
 - **Lighting:** known lens colour differences are removed without changing the overall look.
-- **Modes:** normal plays once in order, and loop is byte-for-byte giffy's output from before alignment existed.
+- **Modes:** normal plays once in order, and loop's exact output bytes are pinned for two shots (on macOS with Pillow 13.0.0).
 
 GitHub Actions runs the suite on every pull request: Linux with Python 3.11 and Pillow 9.4, Linux with the newest Pillow, and macOS with Pillow 13.0.0, where the exact output bytes are checked too.
 
