@@ -148,13 +148,17 @@ src/giffy/_giffy.c      palette, dither + lossy LZW, plain LZW, patch matching
 tests/                  pytest suite and the reference decoder
 bench/                  benchmarks (bring your own photo sets)
 docs/                   design, plans and benchmark reports
-tools/release.sh        cut a release: bump the version, test, commit, tag, push
+tools/check_release.py  what the release button checks before it publishes
 CHANGELOG.md            what changed in each version
 ```
 
 ## Releasing
 
-Add a `## vX.Y.Z (date)` entry to `CHANGELOG.md`, then run `tools/release.sh X.Y.Z` on an up-to-date `main` (`--dry-run` bumps and tests without committing). It refuses a version that isn't newer, a missing changelog entry or uncommitted changes, then bumps `pyproject.toml`, runs the tests, commits, tags `vX.Y.Z` and pushes.
+1. On a branch, set `version` in `pyproject.toml`, run `uv lock`, and change the tag in the install commands above.
+2. In [CHANGELOG.md](CHANGELOG.md), rename `## [Unreleased]` to `## [x.y.z] - date`, or add that section if there isn't one. It has one line per change, each starting with its type (`feat:`, `bugfix:`, `perf:`, `deps:`, `docs:`, `chore:` or `security:`). At the bottom of the file, add a link for the new version and make the `[Unreleased]` link start from it.
+3. Merge that to `main`, then on GitHub open **Actions**, pick **release** and click **Run workflow** on `main`. It runs the tests on all three setups, tags that commit `vx.y.z` and publishes the release with the changelog section as its notes. It stops before testing if the version isn't newer than the last release, the lock file or the install commands have another version, or the changelog section is missing or has a line without a type (`tools/check_release.py`).
+
+Dependabot checks the Python packages and the GitHub Actions once a week and opens a pull request for updates. Merge one only when its tests pass, and note it in the changelog as a `deps:` line.
 
 ## License
 
