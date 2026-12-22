@@ -319,8 +319,9 @@ def test_order_and_delay(tmp_path):
                                 dict(width=65536), dict(lossy=float("nan")), dict(lossy="4"), dict(lossy=-1),
                                 dict(mode="boomerang")])
 def test_bad_arguments(kw):
+    single_colour_frames = [Image.new("RGB", (32, 24))] * 2
     with pytest.raises(ValueError):
-        encode(scene(32, 24, n=2), **kw)
+        encode(single_colour_frames, **kw)
 
 
 def test_mismatched_sizes():
