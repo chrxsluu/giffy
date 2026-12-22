@@ -19,7 +19,7 @@ Options you pass yourself win over the mode's choices: `order=` sets the playbac
 ## Install
 
 ```bash
-uv add "giffy @ git+https://github.com/chrxsluu/giffy@v0.1.1"     # or: pip install "giffy @ git+https://github.com/chrxsluu/giffy@v0.1.1"
+uv add "giffy @ git+https://github.com/chrxsluu/giffy@v0.1.2"     # or: pip install "giffy @ git+https://github.com/chrxsluu/giffy@v0.1.2"
 ```
 
 Pin a release tag, as above. Every release gets a new MAJOR.MINOR.PATCH version and a `vX.Y.Z` tag (see [CHANGELOG.md](CHANGELOG.md) for what each number means), so moving the pin to a newer tag is enough for `pip install` to pick it up. Pinning a bare commit doesn't work that way: pip keeps whatever giffy it already has with the same version number.

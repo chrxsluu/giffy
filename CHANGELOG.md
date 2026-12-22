@@ -12,7 +12,7 @@ Versions are MAJOR.MINOR.PATCH:
 
 While the version starts with 0, a MINOR bump may also break callers. The notes say so when it does.
 
-## [Unreleased]
+## [0.1.2] - 2026-12-21
 
 - docs: `encode_shot` now says exactly what `lossy` limits: how much further from its dithered target colour a pixel may go to make the file smaller.
 - chore: every pull request is tested on Linux and macOS, with the oldest and the newest supported Pillow.
@@ -30,6 +30,7 @@ While the version starts with 0, a MINOR bump may also break callers. The notes 
 - feat: `encode_shot` returns the alignment, so the full-size GIF can reuse the preview's.
 - security: photos over 50 MP are rejected from their header, before decoding.
 
-[Unreleased]: https://github.com/chrxsluu/giffy/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/chrxsluu/giffy/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/chrxsluu/giffy/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/chrxsluu/giffy/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/chrxsluu/giffy/releases/tag/v0.1.0
