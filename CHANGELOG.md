@@ -14,7 +14,7 @@ While the version starts with 0, a MINOR bump may also break callers. The notes 
 
 ## [Unreleased]
 
-- docs: `encode_shot` now describes `lossy` correctly: how much further from its true colour a pixel may go to make the file smaller.
+- docs: `encode_shot` now says exactly what `lossy` limits: how much further from its dithered target colour a pixel may go to make the file smaller.
 - chore: every pull request is tested on Linux and macOS, with the oldest and the newest supported Pillow.
 - chore: releases start from a **Run workflow** button on GitHub, which creates the version tag and the release. `tools/release.sh` is gone.
 
