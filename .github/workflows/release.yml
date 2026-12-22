@@ -12,35 +12,17 @@ jobs:
   check:
     runs-on: ubuntu-latest
     outputs:
-      tag: ${{ steps.version.outputs.tag }}
-      notes: ${{ steps.notes.outputs.notes }}
+      tag: ${{ steps.release.outputs.tag }}
+      notes: ${{ steps.release.outputs.notes }}
     steps:
       - name: Runs from main
         run: test "$GITHUB_REF" = refs/heads/main || { echo "::error::Releases run from main, not $GITHUB_REF_NAME"; exit 1; }
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Version from pyproject.toml is not released yet
-        id: version
-        run: |
-          v=$(grep -m1 '^version' pyproject.toml | cut -d'"' -f2)
-          tag="v$v"
-          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::$tag must be v<x.y.z>"; exit 1; }
-          existing=$(git ls-remote --tags origin "refs/tags/$tag")
-          test -z "$existing" || { echo "::error::$tag already exists. Raise version in pyproject.toml first"; exit 1; }
-          grep -A1 '^name = "giffy"$' uv.lock | grep -qxF "version = \"$v\"" || { echo "::error::uv.lock has another giffy version. Run uv lock"; exit 1; }
-          if grep -oE 'giffy@v[0-9.]+' README.md | grep -vxF "giffy@$tag"; then echo "::error::README.md still installs an older giffy. Point it at $tag"; exit 1; fi
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-      - name: Release notes from CHANGELOG.md
-        id: notes
-        env:
-          TAG: ${{ steps.version.outputs.tag }}
-        run: |
-          v="${TAG#v}"
-          awk -v h="## [$v]" 'index($0, h) == 1 {on = 1; next} on && /^## \[/ {exit} on && !/^\[[^]]*\]: / {print}' CHANGELOG.md > notes.md
-          grep -q '[^[:space:]]' notes.md || { echo "::error::CHANGELOG.md has no section for $v"; exit 1; }
-          if grep -v '^[[:space:]]*$' notes.md | grep -vE '^- (feat|bugfix|perf|deps|docs|chore|security): '; then echo "::error::CHANGELOG.md lines for $v must start with feat:, bugfix:, perf:, deps:, docs:, chore: or security:"; exit 1; fi
-          { echo "notes<<END_OF_NOTES"; cat notes.md; echo "END_OF_NOTES"; } >> "$GITHUB_OUTPUT"
+      - name: Version, lock file, install commands and changelog are ready
+        id: release
+        run: git ls-remote --tags origin | python3 tools/check_release.py >> "$GITHUB_OUTPUT"
 
   test:
     needs: check
