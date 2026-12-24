@@ -4,6 +4,7 @@ A Python package with a C encoder that turns a few photos into a wiggle GIF. "La
 
 ## Commands
 
+- Run it: `uv run giffy out.gif photo1.jpg photo2.jpg photo3.jpg photo4.jpg`. `--help` lists the modes.
 - Tests: `uv run pytest`. One file: `uv run pytest tests/test_modes.py`
 - Release: follow "Releasing" in `README.md`. The **release** workflow runs from `main`.
 
