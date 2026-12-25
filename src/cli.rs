@@ -104,3 +104,14 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> u8 {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_option_prints_the_library_version() {
+        let Ok(Command::Print(text)) = parse(["--version".into()]) else { panic!("--version must print") };
+        assert_eq!(text, format!("giffy {}", crate::VERSION));
+    }
+}
