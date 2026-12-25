@@ -4,7 +4,7 @@ use crate::crowded;
 use crate::encoder::{self, Choices, Strip};
 use crate::error::Res;
 use crate::frame::{Frame, Planes};
-use crate::image::{Image, Photo, Source};
+use crate::image::{Image, MAX_PIXELS, Photo, Source};
 use crate::jpeg::{Blocks, Plane};
 use rayon::prelude::*;
 
@@ -22,6 +22,7 @@ const VERY_FEW_COLOURS: usize = 16;
 const MIN_STRIP_ROWS: usize = 12;
 const MAX_STRIPS: usize = 32;
 const MAX_SIDE: usize = 65535;
+const MAX_THREADS: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Mode {
@@ -101,7 +102,12 @@ struct Loaded {
 /// The photos, decoded no larger than `width` needs. `lining_up`: with room to crop, and small copies.
 fn load(sources: &[&Source], width: Option<usize>, lining_up: bool) -> Res<Vec<Loaded>> {
     let photos = sources.par_iter().map(|p| Photo::open(p)).collect::<Res<Vec<_>>>()?;
+    // lining up compares the photos pixel by pixel, so they must all shrink or none
+    let any_as_pixels = photos.iter().any(|p| p.is_pixels());
     let shrink = |p: &Photo| {
+        if lining_up && any_as_pixels {
+            return 1;
+        }
         let Some(w) = width.filter(|&w| if lining_up { w < p.w } else { w != p.w }) else { return 1 };
         let w = if lining_up { p.w.min((w as f64 / (1.0 - CROP_WITHOUT_UPSCALING)).ceil() as usize) } else { w };
         let fits = (p.w / w).min(p.h / scaled_height(p.w, p.h, w));
@@ -179,7 +185,7 @@ fn prepare(sources: &[&Source], width: Option<usize>, align: &Align, even: bool)
     let mut alignment = None;
     if lining_up {
         same_size(photos.iter().map(|p| p.size).collect())?;
-        let (w, h) = (photos[0].planes.of[0].w, photos[0].planes.of[0].h);
+        let (w, h) = same_size(photos.iter().map(|p| (p.planes.of[0].w, p.planes.of[0].h)).collect())?;
         let mut small = small_photos(&mut photos)?;
         let aspect = w as f64 / h as f64;
         alignment = match align {
@@ -225,6 +231,9 @@ fn prepare(sources: &[&Source], width: Option<usize>, align: &Align, even: bool)
             let Some((tw, th)) = to else {
                 return Ok((Frame { left: area[0], top: area[1], w: cw, h: ch, gains, ..Frame::new(photo.planes) }, false));
             };
+            if th > MAX_SIDE || tw * th > MAX_PIXELS {
+                return Err(format!("a {tw}x{th} GIF is too big: at most {MAX_SIDE} px a side and {MAX_PIXELS} in all").into());
+            }
             let Planes { of: [y, cb, cr], rgb } = photo.planes;
             let resized = |p: Plane| p.resized(area, own, tw, th);
             let (y, (cb, cr)) = rayon::join(|| resized(y), || rayon::join(|| resized(cb), || resized(cr)));
@@ -254,7 +263,8 @@ fn strips(frames: &[Frame], colours: &[[u8; 3]], o: &Options, min: u32, search: 
     let strength = if o.dither { DITHER_SIXTEENTHS } else { 0 };
     // no two colours are further apart
     let lossy = o.lossy.min(442.0);
-    let at_least = if colours.len() <= VERY_FEW_COLOURS { STRIP_PIXELS * 16 } else { STRIP_PIXELS };
+    let long_runs = colours.len() <= VERY_FEW_COLOURS || !o.dither;
+    let at_least = if long_runs { STRIP_PIXELS * 16 } else { STRIP_PIXELS };
     let count = (w * h / at_least).min(h / MIN_STRIP_ROWS).max(1);
     // the fast encoder works on 8 or 16 strips at a time
     let count = if search { count } else { count.next_multiple_of(8) }.min(MAX_STRIPS).min(h);
@@ -323,7 +333,10 @@ pub fn encode_shot(photos: &[Source], o: &Options) -> Res<Shot> {
     let even = o.even.unwrap_or(!matches!(align, Align::Off));
     let sources: Vec<&Source> = used.iter().map(|&i| &photos[i]).collect();
     let order = order.iter().map(|&i| place(i)).collect::<Result<Vec<_>, _>>()?;
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(o.threads.unwrap_or(0)).build().map_err(|e| e.to_string())?;
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(o.threads.unwrap_or(0).min(MAX_THREADS))
+        .build()
+        .map_err(|e| e.to_string())?;
     pool.install(|| {
         let p = prepare(&sources, o.width, &align, even)?;
         Ok(Shot { gif: write(&p, &order, delay as u16, o)?, alignment: p.alignment })
@@ -344,8 +357,11 @@ fn write(shot: &Prepared, order: &[usize], delay: u16, o: &Options) -> Res<Vec<u
         frames.par_iter().map(|f| core::join(&[core::encode_exact(&f.rgb(), &pal, min)], min)).collect()
     } else {
         encoder::by_likeness(&mut colours);
-        let search =
-            shot.enlarged || colours.len() <= FEW_COLOURS || o.lossy > LOSSY_WITH_FEW_CHOICES || crowded::is_crowded(&colours);
+        let search = shot.enlarged
+            || !o.dither
+            || colours.len() <= FEW_COLOURS
+            || o.lossy > LOSSY_WITH_FEW_CHOICES
+            || crowded::is_crowded(&colours);
         strips(frames, &colours, o, min, search)?
     };
     let mut out = Vec::with_capacity(order.iter().map(|&i| data[i].len() + 32).sum::<usize>() + 1024);

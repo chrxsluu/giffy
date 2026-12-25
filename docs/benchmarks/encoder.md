@@ -2,6 +2,9 @@
 
 2026-11-02 · Christopher Luu
 
+> [!NOTE]
+> This report is about the C version, before 0.2.0. See [rust.md](rust.md) for the current one.
+
 The first benchmark: giffy's encoder against shimmy's tuned Pillow encoder (one shared FASTOCTREE palette, Floyd–Steinberg, 4 threads), both in loop mode, unaligned.
 
 4 lens photos per shot, 4 threads, median of 5 runs on an M2 Pro. Quality is measured against the photos at the GIF's size: PSNR, and PSNR after a 1 px blur ("blur"), which is closer to what the eye sees through dither noise. Higher is better for both. Size is the whole 6-frame file.
@@ -33,4 +36,4 @@ On a slower 4-core Linux box (Intel N150, gcc), the synthetic shot runs 718 → 
 > [!NOTE]
 > The real shots are 4-photo sets from a Fuji camera, taken seconds apart, downscaled to OV5640 size (2592 px on the long side). Real lens rigs, and the Pi's ARM cores, still need measuring.
 
-Rerun with `uv run python bench/bench.py [PHOTO_DIR ...]` (one directory per shot). `bench/stages.py` splits the time by stage. The photo sets are not in the repo.
+To rerun it, check out `v0.1.2` and use `uv run python bench/bench.py [PHOTO_DIR ...]` (one directory per shot). `bench/stages.py` splits the time by stage. The photo sets are not in the repo.

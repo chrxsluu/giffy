@@ -1,5 +1,3 @@
-import sys
+from . import main
 
-from giffy import main
-
-sys.exit(main())
+main()

@@ -1,4 +1,5 @@
 import hashlib
+import io
 import math
 import random
 import struct
@@ -77,6 +78,13 @@ def test_lossy_makes_smaller_files_and_keeps_colour(tmp_path, lossy):
     assert psnr(got, src) > (30 if lossy <= 12 else 22)
 
 
+def test_flat_areas_stay_small():
+    w, h = 1200, 900
+    across, down = Image.linear_gradient("L").rotate(90).resize((w, h)), Image.linear_gradient("L").resize((w, h))
+    im = Image.merge("RGB", (across, down, Image.radial_gradient("L").resize((w, h))))
+    assert len(encode([im], dither=False, mode="normal")) < 62_000
+
+
 def tuned_pillow(frames):
     w, h = frames[0].size
     mos = Image.new("RGB", (256 * len(frames), round(h * 256 / w)))
@@ -145,6 +153,17 @@ def test_progressive_jpegs_look_like_baseline_ones(tmp_path):
     assert encode([baseline], mode="normal") == encode([progressive], mode="normal")
 
 
+def test_jpegs_stored_as_rgb_keep_their_colours(tmp_path):
+    src = scene(160, 120, n=1)[0]
+    p, = save_all(tmp_path, [src], quality=95, keep_rgb=True)
+    data = p.read_bytes()
+    adobe = data.index(b"\xff\xee")
+    length = 2 + struct.unpack(">H", data[adobe + 2:adobe + 4])[0]
+    for name, rgb in [("marked.jpg", data), ("by-name.jpg", data[:adobe] + data[adobe + length:])]:
+        (tmp_path / name).write_bytes(rgb)
+        assert psnr(decode(encode([tmp_path / name], mode="normal"), tmp_path)[0], src) > 28, name
+
+
 @pytest.mark.parametrize("ext,kw", [("jpg", dict(quality=95)), ("jpg", dict(quality=95, subsampling=1)), ("png", {})])
 @pytest.mark.parametrize("orientation", range(1, 9))
 def test_exif_orientation_is_applied(tmp_path, orientation, ext, kw):
@@ -205,6 +224,25 @@ def test_caller_images_are_not_changed():
     assert im.mode == "RGBA" and im.size == (64, 48) and im.tobytes() == before
 
 
+def test_files_opened_by_the_caller_and_byte_paths(tmp_path):
+    p, = save_all(tmp_path, scene(64, 48, n=1), "png")
+    want = encode([p], mode="normal")
+    with open(p, "rb") as f:
+        assert encode([f], mode="normal") == encode([io.BytesIO(p.read_bytes())], mode="normal") == want
+    assert encode([bytes(p)], mode="normal") == encode([str(p)], mode="normal") == want
+
+
+def test_photos_left_out_of_the_order_are_not_opened(tmp_path):
+    a, b = save_all(tmp_path, scene(64, 48, n=2))
+    assert encode([a, b, "/no/such.jpg"], order=[0, 1]) == encode([a, b], order=[0, 1])
+
+
+def test_many_wide_frames_keep_their_colours(tmp_path):
+    photos = [scene(5000, 40, n=1, seed=i)[0] for i in range(3)] * 40
+    frames = decode(encode(photos, mode="normal"), tmp_path, slow_decoder=False)
+    assert len(frames) == 120 and psnr(frames[1], photos[1]) > 20
+
+
 def test_order_and_delay(tmp_path):
     src = scene(64, 48, n=3)
     p = tmp_path / "o.gif"
@@ -217,7 +255,8 @@ def test_order_and_delay(tmp_path):
                                 dict(delay_ms=-20), dict(delay_ms=10 ** 7), dict(delay_ms=float("nan")), dict(colors=0),
                                 dict(colors=300), dict(width=65536), dict(lossy=float("nan")), dict(lossy="4"),
                                 dict(lossy=-1), dict(mode="boomerang"), dict(align=(0.5,)), dict(align=(0.5, float("nan"))),
-                                dict(align=(0.5, 0.5, 2)), dict(align=(0.5, 0.5, -1))])
+                                dict(align=(0.5, 0.5, 2)), dict(align=(0.5, 0.5, -1)),
+                                dict(threads=-1), dict(width=10 ** 30)])
 def test_bad_arguments(kw):
     single_colour_frames = [Image.new("RGB", (32, 24))] * 2
     with pytest.raises(ValueError):
@@ -290,6 +329,41 @@ def test_rejects_photos_over_the_pixel_limit_before_decoding(tmp_path, mode):
         encode([bomb, bomb], mode=mode)
 
 
+def peak_memory_mb(photo) -> float:
+    code = """if True:
+        import re, resource, sys, giffy
+        try:
+            giffy.encode([sys.argv[1]], mode="normal")
+        except (ValueError, OSError):
+            pass
+        if sys.platform == "darwin":
+            print(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2 ** 20)
+        else:  # there, getrusage starts from the parent's peak
+            print(int(re.search(r"VmHWM:\\s+(\\d+)", open("/proc/self/status").read())[1]) / 2 ** 10)
+    """
+    return float(subprocess.run([sys.executable, "-c", code, str(photo)], capture_output=True, text=True, check=True).stdout)
+
+
+def test_a_small_jpeg_cannot_fill_the_memory(tmp_path):
+    def segment(marker, body):
+        return b"\xff" + bytes([marker]) + struct.pack(">H", len(body) + 2) + body
+
+    # 16x16 px, but with 4 MB of blocks that take 2 bits each
+    codes = b"\x01" + bytes(15) + b"\x00"
+    bomb = tmp_path / "bomb.jpg"
+    bomb.write_bytes(b"\xff\xd8" + segment(0xDB, b"\x00" + b"\x01" * 64) + segment(0xC0, b"\x08\x00\x10\x00\x10\x03\x01\x11\x00\x02\x11\x00\x03\x11\x00")
+                     + segment(0xC4, b"\x00" + codes + b"\x10" + codes) + segment(0xDA, b"\x03\x01\x00\x02\x00\x03\x00\x00\x3f\x00")
+                     + bytes(4_000_000) + b"\xff\xd9")
+    assert peak_memory_mb(bomb) < 150
+
+
+def test_a_thin_photo_is_not_enlarged_without_end(tmp_path):
+    p, = save_all(tmp_path, [Image.new("RGB", (1, 60000), (9, 8, 7))])
+    for width in (1080, 65535):
+        with pytest.raises(ValueError, match="too big"):
+            encode([p], width=width, mode="normal")
+
+
 def run_cli(*args) -> subprocess.CompletedProcess:
     return subprocess.run([sys.executable, "-m", "giffy", *map(str, args)], capture_output=True, text=True)
 
@@ -355,5 +429,5 @@ def test_bytes_are_the_same_on_every_machine():
         "loop": dict(mode="loop"), "resized": dict(mode="loop", width=230), "shimmy": {},
         "exact search": dict(mode="loop", colors=64)}.items()}
     # a change here is a change to every GIF: make it on purpose, and say so in the changelog
-    assert got == {"loop": "c6ade335caee9ba0", "resized": "5cd043eecd186847", "shimmy": "784fb87da1861dc5",
+    assert got == {"loop": "f25336ced88c933e", "resized": "6932b35ad7477968", "shimmy": "acff927c96179946",
                    "exact search": "4ece2f48d2d4f592"}

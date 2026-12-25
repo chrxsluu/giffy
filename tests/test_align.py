@@ -1,4 +1,5 @@
 import random
+from dataclasses import replace
 
 import pytest
 from PIL import Image, ImageDraw
@@ -210,6 +211,9 @@ def test_reused_alignment_must_fit():
         encode_shot(parallax(3, 20, 4), align=al)
     with pytest.raises(ValueError, match="different shot"):
         encode_shot(parallax(4, 20, 4, size=(640, 360)), align=al)
+    for broken in (dict(gains=al.gains[:2]), dict(shifts=((1e300, 0.0),) * 4), dict(status="odd")):
+        with pytest.raises(ValueError):
+            encode_shot(parallax(4, 20, 4), align=replace(al, **broken))
 
 
 def test_far_subject_no_crop(tmp_path):
@@ -222,6 +226,14 @@ def test_every_kind_of_file_lines_up_the_same(tmp_path, ext, kw):
     from_files, from_pixels = (encode_shot(f, 640).alignment for f in (save_all(tmp_path, frames, ext, **kw), frames))
     assert from_files.status == from_pixels.status == "aligned"
     assert near(shifts_px(from_files), shifts_px(from_pixels))
+
+
+@pytest.mark.parametrize("as_files", [(0,), (1, 3), (2, 3), (3,)])
+def test_files_and_pillow_images_mix(tmp_path, as_files):
+    frames = parallax(4, 40, 8, size=(2600, 1960))
+    paths = save_all(tmp_path, frames, quality=95)
+    shot = encode_shot([paths[i] if i in as_files else f for i, f in enumerate(frames)], width=320)
+    assert shot.alignment.status == "aligned" and holds_still(shot, tmp_path)
 
 
 def test_holds_still_at_full_size(tmp_path):

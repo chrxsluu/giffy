@@ -4,7 +4,7 @@
 
 Fast, full-quality GIFs from a handful of photos, made for [shimmy](https://github.com/chrxsluu/shimmy), the four-lens wigglecam. giffy turns the lens photos into a wiggle GIF that keeps their full size. Out of the box it lines the frames up on one point and evens out the lenses' lighting. It also makes plain GIFs.
 
-giffy is written in Rust. Use it from Python, from the command line, or as a Rust library. On an M2 Pro it makes a 1080 px wiggle GIF from four 5 MP photos in about BENCH1080 ms, where plain Pillow takes about BENCHPIL (see [Results](#results)).
+giffy is written in Rust. Use it from Python, from the command line, or as a Rust library. On an M2 Pro it makes a 1080 px wiggle GIF from four 5 MP photos in about 27 ms, where plain Pillow takes about 900 ms (see [Results](#results)).
 
 ## Modes
 
@@ -65,7 +65,7 @@ What it handles for you:
 - **Rotation:** photos come out the right way up, using the camera's EXIF orientation.
 - **Alpha** is dropped.
 - **Exact colours:** shots with 256 colours or fewer are stored exactly.
-- **Mismatched sizes:** if the photos come out different sizes, it raises `ValueError` instead of guessing.
+- **Mismatched sizes:** if the photos come out different sizes, it raises `ValueError` instead of guessing. So does a `width` that would enlarge a GIF past 50 MP.
 - **Oversized, forged or damaged photos:** a photo over `giffy.MAX_PIXELS` (50 MP) is rejected from its header, before anything is decoded, so a bad file can't use up memory. A file it can't read raises `OSError`.
 - **Determinism:** the same photos always give the same bytes, whatever the thread count or the machine.
 
@@ -93,21 +93,35 @@ again = encode_shot(paths, width=320, align=(0.3, 0.6, 2))       # re-align on a
 
 ## Results
 
-RESULTS
+Average time over five shots of four 5 MP photos, from the JPEG files to the finished GIF, on an M2 Pro. giffy also lines the photos up and evens them out in this time, which Pillow can't do.
+
+| GIF size | Plain Pillow | giffy 0.1.2 (C) | **giffy 0.2.0** |
+|---|---|---|---|
+| Full (5 MP) | 2,228 ms | 139 ms | **40 ms** |
+| 1080 px | 907 ms | 70 ms | **27 ms** |
+| 320 px | 321 ms | 27 ms | **14 ms** |
+
+On 4 threads, giffy 0.2.0 takes 71, 41 and 20 ms. On an Intel N150 (4 cores, Linux), the synthetic shot takes 281 ms at full size, against 373 ms with 0.1.2.
+
+Dark photos need a closer search, which is slower. On all cores they still take about half the time they took with 0.1.2, but at full size on one or four threads they gain nothing.
+
+"Plain Pillow" is `frames[0].save(out, save_all=True, ...)`. It doesn't dither, so its GIFs have visible bands. It was timed once per shot and size, giffy at least nine times.
+
+Full tables: [docs/benchmarks/rust.md](docs/benchmarks/rust.md). The older reports, [modes.md](docs/benchmarks/modes.md) and [encoder.md](docs/benchmarks/encoder.md), compare the C version with Pillow. The Raspberry Pi itself hasn't been measured yet.
 
 ## How it works
 
 Everything happens in Rust, on every core. Photos stay in the form the JPEG stores them in (brightness, and colour at half size) until the encoder needs a row of pixels, so whole images are hardly ever copied.
 
-1. **Decode** (`jpeg.rs`). Nearly all the time in reading a JPEG goes into its Huffman codes, which have to be read one after the other. giffy starts reading at many places at once. A start in the wrong place finds its feet after a few blocks, and the pieces are joined where they agree. Unusual JPEGs, such as progressive ones, go through [libjpeg-turbo-rs](https://crates.io/crates/libjpeg-turbo-rs).
+1. **Decode** (`jpeg.rs`). Reading a JPEG is mostly reading its Huffman codes, one after the other. giffy starts at many places in the file at once. A start in the middle of a code goes wrong at first, falls into step after a few blocks, and the pieces are joined where they agree. Unusual JPEGs, such as progressive ones, go through [libjpeg-turbo-rs](https://crates.io/crates/libjpeg-turbo-rs).
 2. **Line up, crop, even out** (shimmy mode, `align.rs`).
    - **Matching:** on a 320 px grey copy, giffy finds where the detail around the still point sits in each frame. It uses zero-mean normalised cross-correlation, so a brighter lens can't fool it.
    - **All or nothing:** every frame is aligned, or none is. One weak lens is filled in from its evenly spaced neighbours.
    - **Finish:** the shifts are refined at full resolution, the frames are cropped to their shared area, and each lens gets per-channel gains that multiply to 1.
 3. **One palette for the whole shot** (`core.rs`). Exact colours if there are 256 or fewer. Otherwise Wu's variance split on a 5-bit histogram of about 1M sampled pixels, then three k-means passes.
-4. **Dither and compress, many strips at a time** (`encoder.rs`). Floyd–Steinberg dithering and LZW both make each pixel wait for the one before it, which leaves a core idle most of the time. So each frame is cut into up to 32 strips, and every core works on 8 or 16 of them in step, with SIMD (NEON, or AVX2 where the chip has it). The strips join into one normal GIF image: each starts with a cleared LZW table, which GIF allows anywhere.
+4. **Dither and compress, many strips at a time** (`encoder.rs`). With Floyd–Steinberg dithering and LZW, each pixel waits for the one before it, which leaves a core idle most of the time. So each frame is cut into up to 32 strips, and every core works on 8 or 16 of them in step, with SIMD (NEON, or AVX2 where the chip has it). The strips join into one normal GIF image: each starts with a cleared LZW table, which GIF allows anywhere.
 5. **Lossy LZW, with the error diffused.** Each pixel may take any of the 4 nearest colours that are at most `lossy` or so further away than the nearest, if that continues the current LZW string. The extra error goes to its neighbours like any dither error, so areas keep their true colour.
-6. **Crowded palettes get a closer look** (`crowded.rs`). In dark or very smooth photos, dozens of colours would do for a pixel. There, and for enlarged photos and small palettes, giffy compares every possible continuation. That is slower but keeps the files small.
+6. **Crowded palettes get a closer look** (`crowded.rs`). In dark or very smooth photos, dozens of colours would do for a pixel. There, and for enlarged photos, small palettes and `dither=False`, giffy compares every possible continuation. That is slower but keeps the files small.
 7. **Each unique frame is encoded once.** The back-and-forth loop writes frames 2 and 3 twice from the same bytes, under one global colour table.
 
 ## Tests
@@ -124,7 +138,7 @@ What they cover:
 - **Reading photos:** every common kind of JPEG and PNG comes out as Pillow decodes it, all eight EXIF orientations, resizing, and 400 damaged JPEGs that must not crash it.
 - **Alignment:** generated shots with known shifts, covering foreground vs background, taps on other frames, plain spots, flat and dark shots, repeating patterns, a weak lens and taps at the frame edge.
 - **Lighting:** known lens colour differences are removed without changing the overall look.
-- **The same bytes everywhere:** four GIFs' exact bytes are pinned, for any thread count and machine. The NEON and AVX2 code must also match the portable version.
+- **The same bytes everywhere:** the exact bytes of four GIFs are pinned for every machine, and the NEON and AVX2 code must match the portable version.
 
 GitHub Actions runs all of it on every pull request, on Linux (x86-64 and ARM) and macOS.
 

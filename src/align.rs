@@ -82,7 +82,13 @@ impl Alignment {
     }
 
     pub fn fits(&self, n: usize, aspect: f64) -> bool {
-        self.shifts.len() == n && self.reference == middle(n) && (self.aspect / aspect - 1.0).abs() <= 0.01
+        let within = |v: &f64, most: f64| (-most..=most).contains(v);
+        self.shifts.len() == n
+            && self.reference == middle(n)
+            && (self.aspect / aspect - 1.0).abs() <= 0.01
+            && self.shifts.iter().all(|(x, y)| within(x, 1.0) && within(y, 1.0))
+            && (self.gains.is_empty() || self.gains.len() == n)
+            && self.gains.iter().flatten().all(|g| within(g, 4.0) && *g > 0.0)
     }
 }
 

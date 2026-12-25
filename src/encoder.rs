@@ -135,12 +135,14 @@ pub fn encode(strips: &[Strip], pal: &[[u8; 3]], choices: &Choices, min: u32, st
         for l in 0..L {
             let s = strips.get(l).unwrap_or(&strips[0]);
             let y = (s.bottom + r) as isize - rows as isize;
-            if y == s.top as isize {
+            let start = s.top.saturating_sub(RUN_IN);
+            if y == start as isize {
+                // whatever a shorter strip did while it waited for the tallest must not show
+                err.iter_mut().flatten().for_each(|e| e[l / 8][l % 8] = 0);
+            }
+            if y == start as isize || y == s.top as isize {
                 z.tables[l].fill(EMPTY);
                 (z.count[l], z.prefix[l], z.next[l]) = (0, clear, clear + 1);
-                if y == 0 {
-                    err.iter_mut().flatten().for_each(|e| e[l / 8][l % 8] = 0);
-                }
             }
             if l < strips.len() {
                 s.frame.row(y.max(0) as usize, &mut scratch, &mut lines[l]);
@@ -327,8 +329,6 @@ unsafe fn neon_row(
     use std::arch::aarch64::*;
     unsafe {
         let mut at: [*mut u16; L] = std::array::from_fn(|l| codes[l].as_mut_ptr().add(count[l]));
-        // next code = at - base, in u16 steps
-        let mut base: [*mut u16; L] = std::array::from_fn(|l| at[l].wrapping_sub(next[l] as usize));
         let tab: [*mut u32; L] = std::array::from_fn(|l| tabs[l].as_mut_ptr());
         let low = vdupq_n_u16(255);
         let split = |a: uint32x4_t, b: uint32x4_t| {
@@ -392,15 +392,16 @@ unsafe fn neon_row(
                     let best = vminvq_u32(vornq_u32(vorrq_u32(places, vandq_u32(e4, vdupq_n_u32(4095))), same));
                     let hit = best != u32::MAX;
                     let sym = near >> (8 * (best >> 12 & 3)) & 255;
-                    let n = at[l].offset_from(base[l]) as u32;
+                    let n = next[l];
                     let k0 = near & 255;
                     *slots[0] = sel(hit | (old != EMPTY), old, (prefix[l] << 8 | k0) << 12 | n);
                     *at[l] = prefix[l] as u16;
                     at[l] = at[l].add(!hit as usize);
                     prefix[l] = sel(hit, best & 4095, k0);
                     got[i] = colour.as_ptr().add(sel(hit, sym, k0) as usize);
-                    if n + !hit as u32 == MAX {
-                        base[l] = at[l].wrapping_sub(clear as usize + 2);
+                    next[l] = n + !hit as u32;
+                    if next[l] == MAX {
+                        next[l] = clear + 2;
                         (*t.cast::<Table>()).fill(EMPTY);
                     }
                 }
@@ -421,7 +422,6 @@ unsafe fn neon_row(
         }
         for l in 0..L {
             count[l] = at[l].offset_from(codes[l].as_ptr()) as usize;
-            next[l] = at[l].offset_from(base[l]) as u32;
         }
     }
 }
@@ -429,6 +429,28 @@ unsafe fn neon_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_strip_comes_out_the_same_whatever_shares_its_core() {
+        let mut seed = 3u32;
+        let mut random = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        };
+        let (w, h) = (90, 203);
+        let data: Vec<u8> = (0..w * h * 3).map(|i| (i / 3 % w) as u8 * 2 + random() % 32).collect();
+        let frame = Frame::new(crate::frame::Planes::from_rgb(w, h, &data));
+        let mut pal: Vec<[u8; 3]> = (0..256).map(|i| [i as u8, i as u8, (i as u8).wrapping_mul(3)]).collect();
+        by_likeness(&mut pal);
+        let near: Vec<u32> = (0..SLICES).flat_map(|i| choices(&pal, 5.0, i)).collect();
+        let near: &Choices = near[..].try_into().unwrap();
+        // 8 strips of 25 or 26 rows
+        let strips: Vec<Strip> = (0..8).map(|i| Strip { frame: &frame, top: h * i / 8, bottom: h * (i + 1) / 8 }).collect();
+        let together = encode(&strips, &pal, near, 8, 14);
+        for (strip, together) in strips.chunks(1).zip(together) {
+            assert!(encode(strip, &pal, near, 8, 14)[0] == together);
+        }
+    }
 
     #[test]
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]

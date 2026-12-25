@@ -180,35 +180,33 @@ fn wu_cut(m: &[Moments], x: &mut WuBox) -> Option<WuBox> {
     Some(y)
 }
 
-/// About `SAMPLE_PIXELS` of the pixels, as evenly spread whole rows.
+/// About `SAMPLE_PIXELS` of the pixels: evenly spread rows, and evenly spread pixels of those when
+/// the photos have too few rows to skip.
 fn sample_histogram(frames: &[Frame]) -> Vec<Moments> {
     let pixels: usize = frames.iter().map(|f| f.w * f.h).sum();
     let step = (pixels / SAMPLE_PIXELS).max(1);
-    let hists: Vec<Vec<Moments>> = frames
-        .par_iter()
-        .map(|f| {
-            let mut hist = vec![[0i64; 5]; 32 * 32 * 32];
-            let (mut scratch, mut row) = (Scratch::default(), vec![0; f.w]);
-            for y in (step / 2..f.h).step_by(step) {
-                f.row(y, &mut scratch, &mut row);
-                for &p in &row {
-                    let [r, g, b] = [p & 255, p >> 8 & 255, p >> 16].map(i64::from);
-                    let c = &mut hist[((r as usize >> 3) << 10) | ((g as usize >> 3) << 5) | (b as usize >> 3)];
-                    for (s, v) in c.iter_mut().zip([1, r, g, b, r * r + g * g + b * b]) {
-                        *s += v;
-                    }
+    let one = |f: &Frame| {
+        let down = step.min(f.h / 16).max(1);
+        let across = (step / down).clamp(1, f.w);
+        let mut hist = vec![[0i64; 5]; 32 * 32 * 32];
+        let (mut scratch, mut row) = (Scratch::default(), vec![0; f.w]);
+        for y in (down / 2..f.h).step_by(down) {
+            f.row(y, &mut scratch, &mut row);
+            for &p in row[across / 2..].iter().step_by(across) {
+                let [r, g, b] = [p & 255, p >> 8 & 255, p >> 16].map(i64::from);
+                let c = &mut hist[((r as usize >> 3) << 10) | ((g as usize >> 3) << 5) | (b as usize >> 3)];
+                for (s, v) in c.iter_mut().zip([1, r, g, b, r * r + g * g + b * b]) {
+                    *s += v;
                 }
             }
-            hist
-        })
-        .collect();
-    hists
-        .into_iter()
-        .reduce(|mut a, b| {
-            a.as_flattened_mut().iter_mut().zip(b.as_flattened()).for_each(|(a, b)| *a += b);
-            a
-        })
-        .unwrap_or_default()
+        }
+        hist
+    };
+    let add = |mut a: Vec<Moments>, b: Vec<Moments>| {
+        a.as_flattened_mut().iter_mut().zip(b.as_flattened()).for_each(|(a, b)| *a += b);
+        a
+    };
+    frames.par_iter().map(one).reduce_with(add).unwrap_or_default()
 }
 
 fn accumulate(hist: &[Moments]) -> Vec<Moments> {
@@ -308,6 +306,7 @@ pub fn remap(rgb: &[u8], p: &Pal) -> Vec<u8> {
 }
 
 /// A run of LZW codes, LSB first, that needn't end on a whole byte.
+#[derive(PartialEq)]
 pub struct Bits {
     bytes: Vec<u8>,
     len: usize,

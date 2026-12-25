@@ -278,6 +278,10 @@ impl Photo {
         Photo { stored, orientation, w, h }
     }
 
+    pub fn is_pixels(&self) -> bool {
+        matches!(self.stored, Stored::Rgb(_))
+    }
+
     pub fn jpeg(&self) -> Option<&Jpeg> {
         match &self.stored {
             Stored::Jpeg(_, jpeg) => jpeg.as_deref(),

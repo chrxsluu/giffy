@@ -58,13 +58,11 @@ pub unsafe fn row(
     unsafe {
         let mut line = [std::ptr::null::<u32>(); L];
         let mut tables = [std::ptr::null_mut::<u32>(); L];
-        // next code = at - base, in u16 steps
-        let (mut at, mut base) = ([std::ptr::null_mut::<u16>(); L], [std::ptr::null_mut::<u16>(); L]);
+        let mut at = [std::ptr::null_mut::<u16>(); L];
         for l in 0..L {
             line[l] = lines[l].as_ptr();
             tables[l] = z.tables[l].as_mut_ptr();
             at[l] = z.codes[l].as_mut_ptr().add(z.count[l]);
-            base[l] = at[l].wrapping_sub(z.next[l] as usize);
         }
         let zero = _mm_setzero_si128();
         let (most, round, half) = (_mm_set1_epi16(255), _mm_set1_epi16(64), _mm_set1_epi16(half));
@@ -111,15 +109,16 @@ pub unsafe fn row(
                     let hit = hits != 0;
                     let j = (hits | 16).trailing_zeros() as usize & 3;
                     let (old, found) = (*slots[0], *slots[j]);
-                    let n = at[l].offset_from(base[l]) as u32;
+                    let n = z.next[l];
                     let nearest = near & 255;
                     *slots[0] = sel(hit | (old != EMPTY), old, (prefix << 8 | nearest) << 12 | n);
                     *at[l] = prefix as u16;
                     at[l] = at[l].add(!hit as usize);
                     z.prefix[l] = sel(hit, found & 4095, nearest);
                     got[i] = colour.as_ptr().add((near >> (8 * j) & 255) as usize);
-                    if n + !hit as u32 == MAX {
-                        base[l] = at[l].wrapping_sub(clear as usize + 2);
+                    z.next[l] = n + !hit as u32;
+                    if z.next[l] == MAX {
+                        z.next[l] = clear + 2;
                         z.tables[l].fill(EMPTY);
                     }
                 }
@@ -140,9 +139,8 @@ pub unsafe fn row(
                 _mm_storeu_si128(errors.add(w * 3 * L + c * L + 8 * g).cast(), *left);
             }
         }
-        for l in 0..L {
-            z.count[l] = at[l].offset_from(z.codes[l].as_ptr()) as usize;
-            z.next[l] = at[l].offset_from(base[l]) as u32;
+        for (l, at) in at.iter().enumerate() {
+            z.count[l] = at.offset_from(z.codes[l].as_ptr()) as usize;
         }
     }
 }

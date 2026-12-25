@@ -62,7 +62,7 @@ fn encode<'py>(
     colors: i64,
     dither: bool,
     lossy: f64,
-    threads: Option<usize>,
+    threads: Option<i64>,
     align: Option<AlignTo>,
     even: Option<bool>,
     mode: &str,
@@ -92,7 +92,7 @@ fn encode<'py>(
         colors: index(colors, "colors")?,
         dither,
         lossy: lossy as f32,
-        threads,
+        threads: threads.map(|t| index(t, "threads")).transpose()?,
         align,
         even,
     };

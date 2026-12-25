@@ -1,4 +1,5 @@
 //! Baseline JPEG, decoded by many cores at once. None = not a kind this handles.
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 pub type Block = [i16; 64];
 const ZIGZAG: [u8; 128] = {
@@ -43,10 +44,14 @@ pub struct Jpeg {
     /// MCUs between restart markers, or 0, and where in the scan each stretch starts.
     restart: usize,
     stretches: Vec<usize>,
+    /// Blocks handed out to the runs so far. A hostile file can hold far more than its photo needs.
+    spent: AtomicUsize,
 }
 
 const PEEK: u32 = 16;
 const SHORT: u32 = 11;
+/// How many blocks a run is allowed at a time.
+const BATCH: usize = 256;
 /// Zeros after the scan, so reading 8 bytes at a time stays inside.
 const PAD: usize = 40;
 fn table(counts: &[u8], symbols: &[u8], is_dc: bool) -> Option<Table> {
@@ -91,6 +96,7 @@ pub fn parse(b: &[u8]) -> Option<Jpeg> {
         scan: vec![],
         restart: 0,
         stretches: vec![0],
+        spent: AtomicUsize::new(0),
     };
     let mut at = 2;
     loop {
@@ -150,7 +156,9 @@ pub fn parse(b: &[u8]) -> Option<Jpeg> {
             0xEE if s.starts_with(b"Adobe") && s.get(11) == Some(&0) => return None,
             0xDD => j.restart = u16::from_be_bytes(*s.first_chunk()?) as usize,
             0xDA => {
-                if j.comps.len() != 3 || s.len() < 7 || s[0] != 3 {
+                // three channels stored as RGB, by the other way of saying so
+                let rgb = j.comps.iter().map(|c| c.id).eq(*b"RGB");
+                if j.comps.len() != 3 || s.len() < 7 || s[0] != 3 || rgb {
                     return None;
                 }
                 for (c, t) in j.comps.iter_mut().zip(s[1..].as_chunks::<2>().0) {
@@ -206,8 +214,9 @@ type Tables<'a> = (&'a [u32; 1 << SHORT], &'a [u32; 1 << PEEK]);
 pub struct Run<'a> {
     from: u64,
     stop: u64,
-    /// The most blocks to read.
+    /// The most blocks to read; raised step by step while the photo's allowance lasts.
     most: usize,
+    gave_up: bool,
     /// Also stops at the first of these places it reaches, and notes it in `end`.
     until_in: &'a [u64],
     end: Option<u64>,
@@ -223,6 +232,7 @@ impl Run<'_> {
             from,
             stop,
             most,
+            gave_up: false,
             until_in: &[],
             end: None,
             blocks: Vec::with_capacity(room),
@@ -232,10 +242,14 @@ impl Run<'_> {
     }
 
     #[inline(always)]
-    fn enough(&mut self, at: u64) -> bool {
+    fn enough(&mut self, at: u64, spent: &AtomicUsize, allowance: usize) -> bool {
         if !self.until_in.is_empty() && at != self.from && self.until_in.binary_search(&at).is_ok() {
             self.end = Some(at);
             return true;
+        }
+        if at < self.stop && self.starts.len() == self.most && allowance > 0 {
+            self.gave_up = spent.fetch_add(BATCH, Relaxed) >= allowance;
+            self.most += if self.gave_up { 0 } else { BATCH };
         }
         at >= self.stop || self.starts.len() >= self.most
     }
@@ -282,6 +296,8 @@ impl Jpeg {
     fn run_loop(&self, a: &mut Run, b: &mut Run) {
         let tables = &self.tables()[..];
         let scan = &self.scan[..];
+        // enough for the photo, a few false starts per piece, and padding; stretches are counted exactly
+        let allowance = if self.restart > 0 { 0 } else { self.wanted() / 8 * 9 + 1024 + 4 * BATCH * self.pieces() };
         let limit = scan.len() - 16;
         macro_rules! refill {
             ($s:ident) => {
@@ -313,7 +329,7 @@ impl Jpeg {
         macro_rules! begin {
             ($s:ident, $out:expr, $ac:ident, $block:ident, $k:ident) => {{
                 let at = ($s.ptr as u64 * 8 - $s.have as u64) << 3 | $s.phase as u64;
-                if $s.ptr >= limit || $out.enough(at) {
+                if $s.ptr >= limit || $out.enough(at, &self.spent, allowance) {
                     false
                 } else {
                     $out.starts.push(at);
@@ -387,7 +403,9 @@ impl Jpeg {
             }
             let cut = |i: usize| (((self.scan.len() - PAD) / self.pieces() * i) as u64 * 8) << 3;
             let stop = if i + 1 == self.pieces() { u64::MAX } else { cut(i + 1) };
-            Run::new(cut(i), stop, usize::MAX, self.wanted() / self.pieces() * 5 / 4 + 64)
+            // a block takes at least 2 bits
+            let room = (self.wanted() / self.pieces() * 5 / 4 + 64).min(self.scan.len() * 4);
+            Run::new(cut(i), stop, 0, room)
         });
         let [a, b] = &mut runs;
         self.run(a, b);
@@ -402,7 +420,7 @@ impl Jpeg {
     /// The blocks in order, given every piece: carry on past each piece's end until landing on a
     /// block the next piece also found. None when the data doesn't add up.
     pub fn stitch(&self, pieces: Vec<Run>) -> Option<Blocks> {
-        let (mut runs, mut steps) = (Vec::new(), Vec::with_capacity(self.wanted() + 64));
+        let (mut runs, mut steps) = (Vec::new(), Vec::new());
         let mut from = 0;
         let mut pieces = pieces.into_iter().peekable();
         while let Some(p) = pieces.next() {
@@ -417,6 +435,9 @@ impl Jpeg {
                 runs.push((p.blocks, 0));
                 continue;
             }
+            if p.gave_up {
+                return None;
+            }
             let last = *p.starts.last()?;
             if from > p.blocks.len() {
                 return None;
@@ -424,7 +445,7 @@ impl Jpeg {
             steps.extend(&p.steps[from..]);
             runs.push((p.blocks, from));
             let Some(after) = pieces.peek().filter(|p| p.stop > 0) else { break };
-            let mut extra = Run { until_in: &after.starts, ..Run::new(last, u64::MAX, usize::MAX, 0) };
+            let mut extra = Run { until_in: &after.starts, ..Run::new(last, u64::MAX, 0, 0) };
             self.run(&mut extra, &mut Run::new(0, 0, 0, 0));
             let end = extra.end?;
             from = after.starts.binary_search(&end).ok()?;

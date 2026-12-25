@@ -66,16 +66,22 @@ def _pixels(im: Image.Image) -> tuple[int, int, bytes, int]:
 
 
 def _photo(src: Source):
-    if not isinstance(src, (str, os.PathLike)):
+    if isinstance(src, bytes):
+        src = os.fsdecode(src)
+    if isinstance(src, (str, os.PathLike)):
+        try:
+            with open(src, "rb") as f:
+                start = f.read(4)
+        except OSError:
+            return src  # Rust reports it, after checking the options
+        if start.startswith(b"\xff\xd8") or start == b"\x89PNG":
+            return src
+    elif not hasattr(src, "read"):
         return _pixels(src)
-    with open(src, "rb") as f:
-        start = f.read(4)
-    if start.startswith(b"\xff\xd8") or start == b"\x89PNG":
-        return src
     try:
         from PIL import Image
     except ImportError:
-        raise ValueError(f"{os.fspath(src)} is not a JPEG or PNG; install Pillow to use other formats") from None
+        raise ValueError(f"{src} is not a JPEG or PNG file; install Pillow to use other kinds") from None
     with Image.open(src) as im:
         return _pixels(im)
 
@@ -127,9 +133,13 @@ def encode_shot(images: Sequence[Source], width: int | None = None, delay_ms: fl
     """
     if isinstance(lossy, bool) or not isinstance(lossy, (int, float)) or not math.isfinite(lossy) or lossy < 0:
         raise ValueError(f"lossy must be a finite number >= 0, got {lossy!r}")
-    gif, alignment = _giffy.encode([_photo(src) for src in images], width, delay_ms,
-                                   None if order is None else list(order), colors, dither, lossy, threads,
-                                   _align_for_rust(align), even, mode)
+    if width is not None and not 1 <= width <= 0xFFFF:
+        raise ValueError(f"width must be 1..65535, got {width}")
+    order = None if order is None else list(order)
+    unused = (0, 0, b"", 1)
+    photos = [_photo(src) if order is None or i in order else unused for i, src in enumerate(images)]
+    gif, alignment = _giffy.encode(photos, width, delay_ms, order, colors, bool(dither), lossy, threads,
+                                   _align_for_rust(align), None if even is None else bool(even), mode)
     if alignment is not None:
         ref, point, shifts, crop, aspect, status, confidence, gains = alignment
         alignment = Alignment(ref, point, tuple(shifts), tuple(crop), aspect, status, confidence, tuple(map(tuple, gains)))
@@ -144,6 +154,7 @@ def make_gif(images: Sequence[Source], out: str | os.PathLike, width: int | None
     return out
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    """The `giffy` command. Returns its exit code."""
-    return _giffy.main(list(sys.argv[1:] if argv is None else argv))
+def main(argv: Sequence[str] | None = None) -> None:
+    """The `giffy` command. Exits with 2 on bad options and 1 when the GIF can't be made."""
+    if code := _giffy.main(list(sys.argv[1:] if argv is None else argv)):
+        sys.exit(code)
