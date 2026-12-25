@@ -302,12 +302,6 @@ pub fn palette(frames: &[Frame], k: usize) -> (Vec<[u8; 3]>, bool) {
     }
 }
 
-/// One of 16 slices of the nearest colour per 6-6-6 colour cell.
-pub fn nearest_slice(p: &Pal, slice: usize) -> impl Iterator<Item = u8> + '_ {
-    let centre = |v: usize| (v * 4 + 2) as u8;
-    (0..4 * 64 * 64).map(move |at| nearest(p, centre(slice * 4 + (at >> 12)), centre(at >> 6 & 63), centre(at & 63)))
-}
-
 pub fn remap(rgb: &[u8], p: &Pal) -> Vec<u8> {
     let mut cs = ColorSet::new();
     for i in 0..p.n {

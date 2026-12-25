@@ -134,8 +134,7 @@ fn strips(frames: &[Frame], colours: &[[u8; 3]], lossy: f32, min: u32, search: b
     let count = (w * h / STRIP_PIXELS).min(h / MIN_STRIP_ROWS).max(1).next_multiple_of(8).min(MAX_STRIPS).min(h);
     let strips: Vec<Strip> = frames.iter().flat_map(|f| (0..count).map(move |i| Strip { frame: f, top: h * i / count, bottom: h * (i + 1) / count })).collect();
     let strips: Vec<Bits> = if search {
-        let pal = Pal::new(colours.as_flattened()).ok_or("empty palette")?;
-        let lut: Vec<u8> = (0..crowded::LUT_SLICES).into_par_iter().flat_map_iter(|i| core::nearest_slice(&pal, i)).collect();
+        let lut: Vec<u8> = (0..encoder::SLICES).into_par_iter().flat_map_iter(|i| encoder::choices(colours, 0.0, i).into_iter().map(|c| c as u8)).collect();
         strips.into_par_iter().with_max_len(1).map(|s| crowded::encode(s, colours, &lut, min, lossy, DITHER_SIXTEENTHS.into())).collect()
     } else {
         let choices: Vec<u32> = (0..encoder::SLICES).into_par_iter().flat_map_iter(|i| encoder::choices(colours, lossy * LOSSY_FOR_FOUR_CHOICES, i)).collect();

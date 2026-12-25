@@ -4,7 +4,6 @@ use crate::core::{BitWriter, Bits};
 use crate::encoder::{RUN_IN, Strip};
 use crate::frame::Scratch;
 
-pub const LUT_SLICES: usize = 16;
 type Lut = [u8; 64 * 64 * 64];
 const NONE: u16 = 0xFFFF;
 const MAX_CODES: usize = 4096;
