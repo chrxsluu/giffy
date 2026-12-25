@@ -1,9 +1,6 @@
-//! Port of `_giffy.c`: same algorithms, same rounding, byte-identical output.
 use std::hint::select_unpredictable;
-use std::sync::atomic::{AtomicU16, Ordering::Relaxed};
 
 pub const LUT_SIZE: usize = 64 * 64 * 64;
-pub const EMPTY: u16 = 0xFFFF;
 const SAMPLE_PIXELS: u64 = 1 << 20;
 
 pub struct Pal {
@@ -72,16 +69,50 @@ fn nearest(p: &Pal, r: u8, g: u8, b: u8) -> u8 {
     nearest_f(&p.fr, &p.fg, &p.fb, r.into(), g.into(), b.into()) as u8
 }
 
-#[inline(always)]
-fn lut_get(lut: &[AtomicU16; LUT_SIZE], p: &Pal, [r, g, b]: [u8; 3]) -> u8 {
-    let slot = &lut[((r as usize >> 2) << 12) | ((g as usize >> 2) << 6) | (b as usize >> 2)];
-    let v = slot.load(Relaxed);
-    if (v as usize) < p.n {
-        return v as u8;
+pub type Lut = [u8; LUT_SIZE];
+pub const LUT_SLICES: usize = 16;
+
+/// One slice of the nearest-colour table, by blocks of 4 x 4 x 4 entries: only colours that could
+/// win somewhere in the block are compared for its entries.
+pub fn lut_slice(p: &Pal, slice: usize) -> Vec<u8> {
+    let mut out = vec![0; LUT_SIZE / LUT_SLICES];
+    let nearest_and_farthest_squared = |c: &[i32; 256], lo: i32| -> [[i32; 256]; 2] {
+        let hi = lo + 12;
+        let near = std::array::from_fn(|i| (lo - c[i]).max(c[i] - hi).max(0).pow(2));
+        [near, std::array::from_fn(|i| (c[i] - lo).max(hi - c[i]).pow(2))]
+    };
+    let at = |v: usize| v as i32 * 16 + 2;
+    let ([near_r, far_r], green, blue) = (
+        nearest_and_farthest_squared(&p.r, at(slice)),
+        std::array::from_fn::<_, 16, _>(|v| nearest_and_farthest_squared(&p.g, at(v))),
+        std::array::from_fn::<_, 16, _>(|v| nearest_and_farthest_squared(&p.b, at(v))),
+    );
+    for (cg, [near_g, far_g]) in green.iter().enumerate() {
+        for (cb, [near_b, far_b]) in blue.iter().enumerate() {
+            let near: [i32; 256] = std::array::from_fn(|i| near_r[i] + near_g[i] + near_b[i]);
+            let far: [i32; 256] = std::array::from_fn(|i| far_r[i] + far_g[i] + far_b[i]);
+            let bound = far[..p.n].iter().fold(i32::MAX, |a, &b| a.min(b));
+            // distance << 8 | index, so the smallest is the nearest, and the first of equals
+            let mut best = [u32::MAX; 64];
+            for i in (0..p.n).filter(|&i| near[i] <= bound) {
+                let d = |c: i32, lo: i32| std::array::from_fn::<_, 4, _>(|s| (lo + 4 * s as i32 - c).pow(2) as u32);
+                let (dr, dg, db) = (d(p.r[i], at(slice)), d(p.g[i], at(cg)), d(p.b[i], at(cb)));
+                for (e, b) in best.iter_mut().enumerate() {
+                    *b = (*b).min((dr[e >> 4] + dg[e >> 2 & 3] + db[e & 3]) << 8 | i as u32);
+                }
+            }
+            for (e, b) in best.iter().enumerate() {
+                out[(e >> 4) << 12 | (cg * 4 + (e >> 2 & 3)) << 6 | (cb * 4 + (e & 3))] = *b as u8;
+            }
+        }
     }
-    let v = nearest(p, (r & !3) | 2, (g & !3) | 2, (b & !3) | 2);
-    slot.store(v.into(), Relaxed);
-    v
+    out
+}
+
+#[inline(always)]
+fn lut_get(lut: &Lut, v: [i32; 3]) -> u8 {
+    let [r, g, b] = v.map(|v| v as u8 as usize >> 2);
+    lut[r << 12 | g << 6 | b]
 }
 
 const CSET: usize = 1024;
@@ -318,58 +349,72 @@ pub fn remap(rgb: &[u8], p: &Pal) -> Vec<u8> {
     px.iter().map(|&c| cs.find(pack(c)).unwrap_or_else(|| nearest(p, c[0], c[1], c[2]))).collect()
 }
 
-/// GIF packs codes LSB first into blocks of at most 255 bytes, each led by its length.
+/// A run of LZW codes, LSB first, that needn't end on a whole byte.
+pub struct Bits {
+    bytes: Vec<u8>,
+    len: usize,
+}
+
 struct BitWriter {
     out: Vec<u8>,
     pos: usize,
-    block: usize,
-    count: u32,
     acc: u64,
     nbits: u32,
 }
 
 impl BitWriter {
-    /// Codes are at most 12 bits: one per pixel, plus clears and a length byte per 255.
-    /// Sized up front, because growing on demand costs the hot loop its registers.
-    fn new(min: u32, pixels: usize) -> Self {
-        let raw = 12 * (pixels + pixels / 3000 + 8) / 8 + 8;
-        let mut out = vec![0; raw + raw / 255 + 16];
-        out[0] = min as u8;
-        BitWriter { out, pos: 2, block: 1, count: 0, acc: 0, nbits: 0 }
-    }
-
-    #[inline(always)]
-    fn byte(&mut self, v: u8) {
-        self.out[self.pos] = v;
-        self.pos += 1;
-        self.count += 1;
-        if self.count == 255 {
-            self.out[self.block] = 255;
-            self.block = self.pos;
-            self.pos += 1;
-            self.count = 0;
-        }
+    /// Codes are at most 12 bits: one per pixel, plus clears.
+    fn new(pixels: usize) -> Self {
+        BitWriter { out: vec![0; 12 * (pixels + pixels / 3000 + 8) / 8 + 16], pos: 0, acc: 0, nbits: 0 }
     }
 
     #[inline(always)]
     fn emit(&mut self, code: u32, size: u32) {
         self.acc |= (code as u64) << self.nbits;
         self.nbits += size;
-        while self.nbits >= 8 {
-            self.byte(self.acc as u8);
-            self.acc >>= 8;
-            self.nbits -= 8;
+        if self.nbits >= 32 {
+            self.out[self.pos..self.pos + 4].copy_from_slice(&(self.acc as u32).to_le_bytes());
+            self.pos += 4;
+            self.acc >>= 32;
+            self.nbits -= 32;
         }
     }
 
-    fn finish(mut self) -> Vec<u8> {
-        if self.nbits > 0 {
-            self.byte(self.acc as u8);
-        }
-        self.out[self.block] = self.count as u8;
-        self.out.truncate(if self.count > 0 { self.pos + 1 } else { self.pos });
-        self.out
+    fn finish(mut self) -> Bits {
+        self.out.truncate(self.pos);
+        self.out.extend(&self.acc.to_le_bytes()[..self.nbits.div_ceil(8) as usize]);
+        Bits { bytes: self.out, len: self.pos * 8 + self.nbits as usize }
     }
+}
+
+/// GIF image data from a frame's strips: one code stream, in length-prefixed blocks.
+pub fn join(strips: &[Bits], min: u32) -> Vec<u8> {
+    let mut all = Vec::with_capacity(strips.iter().map(|s| s.bytes.len() + 1).sum());
+    let mut total = 0;
+    for s in strips {
+        let used = total % 8;
+        if used == 0 {
+            all.extend(&s.bytes);
+        } else {
+            let mut carry = all.pop().unwrap_or(0);
+            all.extend(s.bytes.iter().map(|&b| {
+                let whole = carry | b << used;
+                carry = b >> (8 - used);
+                whole
+            }));
+            all.push(carry);
+        }
+        total += s.len;
+        all.truncate(total.div_ceil(8));
+    }
+    let mut out = Vec::with_capacity(all.len() + all.len() / 255 + 3);
+    out.push(min as u8);
+    for block in all.chunks(255) {
+        out.push(block.len() as u8);
+        out.extend(block);
+    }
+    out.push(0);
+    out
 }
 
 const HBITS: u32 = 14;
@@ -394,10 +439,10 @@ struct Lzw<const LISTS: bool> {
 }
 
 impl<const LISTS: bool> Lzw<LISTS> {
-    fn new(min: u32, first: u8, pixels: usize) -> Self {
+    fn new(min: u32, first: u8, pixels: usize, opens_stream: bool) -> Self {
         let clear = 1 << min;
         let mut z = Lzw {
-            b: BitWriter::new(min, pixels),
+            b: BitWriter::new(pixels),
             clear,
             next: clear + 2,
             gen_: 1,
@@ -410,7 +455,9 @@ impl<const LISTS: bool> Lzw<LISTS> {
             next_sibling: Box::new([NONE; MAX_CODES]),
             last_index: Box::new([0; MAX_CODES]),
         };
-        z.b.emit(clear, z.size);
+        if opens_stream {
+            z.b.emit(clear, z.size);
+        }
         z
     }
 
@@ -472,11 +519,12 @@ impl<const LISTS: bool> Lzw<LISTS> {
         }
     }
 
-    fn finish(mut self) -> Vec<u8> {
+    /// Ends with a clear code, so the next strip starts from an empty table, or the end code.
+    fn finish(mut self, closes_stream: bool) -> Bits {
         self.b.emit(self.prefix, self.size);
         // a GIF decoder adds one more table entry on reading the last string, which may widen the next code
         let wider = self.next == 1 << self.size && self.size < 12;
-        self.b.emit(self.clear + 1, self.size + wider as u32);
+        self.b.emit(self.clear + closes_stream as u32, self.size + wider as u32);
         self.b.finish()
     }
 
@@ -511,29 +559,77 @@ fn dist2(p: &Pal, k: u8, v: [i32; 3]) -> i32 {
     r * r + g * g + b * b
 }
 
-/// None when an index doesn't fit the code size or there are no pixels.
-pub fn lzw(idx: &[u8], min: u32) -> Option<Vec<u8>> {
-    let (&first, rest) = idx.split_first()?;
-    if idx.iter().any(|&c| c as u32 >= 1 << min) {
-        return None;
-    }
-    let mut z = Lzw::<false>::new(min, first, idx.len());
-    for &c in rest {
+#[derive(Clone, Copy)]
+pub struct Strip {
+    pub top: usize,
+    pub bottom: usize,
+    pub last: bool,
+}
+
+/// A whole frame whose colours are all in the palette.
+pub fn encode_exact(rgb: &[u8], p: &Pal, min: u32) -> Bits {
+    let idx = remap(rgb, p);
+    let mut z = Lzw::<false>::new(min, idx[0], idx.len(), true);
+    for &c in &idx[1..] {
         match z.find_child(c) {
             Ok(code) => z.prefix = code,
             Err(slot) => z.end_string(c, slot),
         }
     }
-    Some(z.finish())
+    z.finish(true)
 }
 
+/// Rows dithered above a strip and thrown away, so its first row gets the error it would have got.
+const RUN_IN: usize = 8;
+
 /// Dithers (error x strength/16) and LZW-encodes in one pass.
-pub fn encode(rgb: &[u8], w: usize, p: &Pal, lut: &[AtomicU16; LUT_SIZE], min: u32, lossy: f32, strength: i32) -> Vec<u8> {
-    if lossy > 0.0 {
-        dither::<true>(rgb, w, p, lut, min, lossy, strength)
-    } else {
-        dither::<false>(rgb, w, p, lut, min, lossy, strength)
+#[allow(clippy::too_many_arguments)]
+pub fn encode(rgb: &[u8], w: usize, p: &Pal, lut: &Lut, min: u32, lossy: f32, strength: i32, s: Strip) -> Bits {
+    let px = rgb.as_chunks::<3>().0;
+    let mut err = Errors { above: [0; 3].map(|_| vec![0; w + 2]), below: [0; 3].map(|_| vec![0; w + 2]), strength };
+    for row in px[s.top.saturating_sub(RUN_IN) * w..s.top * w].chunks_exact(w) {
+        err.dither_row(row, p, |v| lut_get(lut, v));
     }
+    let rows = &px[s.top * w..s.bottom * w];
+    if lossy > 0.0 {
+        let mut z = None;
+        for row in rows.chunks_exact(w) {
+            err.dither_row(row, p, |v| {
+                let k = lut_get(lut, v);
+                let Some(z) = &mut z else {
+                    z = Some(Lzw::<true>::new(min, k, rows.len(), s.top == 0));
+                    return k;
+                };
+                match z.nearest_child_within(p, k, v, lossy) {
+                    Some((code, near)) => {
+                        z.prefix = code;
+                        near
+                    }
+                    None => {
+                        z.end_string(k, 0);
+                        k
+                    }
+                }
+            });
+        }
+        return z.map_or(Bits { bytes: vec![], len: 0 }, |z| z.finish(s.last));
+    }
+    let mut z = None;
+    for row in rows.chunks_exact(w) {
+        err.dither_row(row, p, |v| {
+            let k = lut_get(lut, v);
+            let Some(z) = &mut z else {
+                z = Some(Lzw::<false>::new(min, k, rows.len(), s.top == 0));
+                return k;
+            };
+            match z.find_child(k) {
+                Ok(code) => z.prefix = code,
+                Err(slot) => z.end_string(k, slot),
+            }
+            k
+        });
+    }
+    z.map_or(Bits { bytes: vec![], len: 0 }, |z| z.finish(s.last))
 }
 
 #[inline(always)]
@@ -541,40 +637,28 @@ fn add_error(c: u8, err_x256: i32) -> i32 {
     (c as i32 + ((err_x256 + 128) >> 8)).clamp(0, 255)
 }
 
-fn dither<const LISTS: bool>(
-    rgb: &[u8], w: usize, p: &Pal, lut: &[AtomicU16; LUT_SIZE], min: u32, lossy: f32, strength: i32,
-) -> Vec<u8> {
-    let px = rgb.as_chunks::<3>().0;
-    // One plane per channel: side by side, the compiler packs them into vector registers, which
-    // costs ~20% in a loop where every pixel waits for the one before it.
-    let mut row_err = [0; 3].map(|_| vec![0i32; w + 2]);
-    let mut next_err = row_err.clone();
-    let mut z = Lzw::<LISTS>::new(min, lut_get(lut, p, px[0]), px.len());
-    let (to_right, to_down_left, to_down) = (7 * strength, 3 * strength, 5 * strength);
-    let mut first = true;
-    for row in px.chunks_exact(w) {
+/// Floyd-Steinberg error, x 256. One plane per channel: side by side, the compiler packs them into
+/// vector registers, which costs ~20% in a loop where every pixel waits for the one before it.
+struct Errors {
+    above: [Vec<i32>; 3],
+    below: [Vec<i32>; 3],
+    strength: i32,
+}
+
+impl Errors {
+    /// `pick` gets each pixel's target colour and returns the palette index used for it.
+    #[inline(always)]
+    fn dither_row(&mut self, row: &[[u8; 3]], p: &Pal, mut pick: impl FnMut([i32; 3]) -> u8) {
+        let (w, strength) = (row.len(), self.strength);
+        let (to_right, to_down_left, to_down) = (7 * strength, 3 * strength, 5 * strength);
         let (mut right_r, mut right_g, mut right_b) = (0, 0, 0);
         let (mut left_r, mut left_g, mut left_b) = (0, 0, 0);
         let (mut below_r, mut below_g, mut below_b) = (0, 0, 0);
-        let [in_r, in_g, in_b] = row_err.each_ref().map(|e| &e[1..=w]);
-        let [out_r, out_g, out_b] = next_err.each_mut().map(|e| &mut e[..=w]);
+        let [in_r, in_g, in_b] = self.above.each_ref().map(|e| &e[1..=w]);
+        let [out_r, out_g, out_b] = self.below.each_mut().map(|e| &mut e[..=w]);
         for (x, s) in row.iter().enumerate() {
             let v = [add_error(s[0], in_r[x] + right_r), add_error(s[1], in_g[x] + right_g), add_error(s[2], in_b[x] + right_b)];
-            let mut k = lut_get(lut, p, [v[0] as u8, v[1] as u8, v[2] as u8]);
-            if first {
-                first = false;
-            } else if LISTS {
-                match z.nearest_child_within(p, k, v, lossy) {
-                    Some((code, s)) => (z.prefix, k) = (code, s),
-                    None => z.end_string(k, 0),
-                }
-            } else {
-                match z.find_child(k) {
-                    Ok(code) => z.prefix = code,
-                    Err(slot) => z.end_string(k, slot),
-                }
-            }
-            let i = k as usize;
+            let i = pick(v) as usize;
             let (er, eg, eb) = (v[0] - p.r[i], v[1] - p.g[i], v[2] - p.b[i]);
             (right_r, right_g, right_b) = (to_right * er, to_right * eg, to_right * eb);
             out_r[x] = left_r + to_down_left * er;
@@ -584,9 +668,8 @@ fn dither<const LISTS: bool>(
             (below_r, below_g, below_b) = (strength * er, strength * eg, strength * eb);
         }
         (out_r[w], out_g[w], out_b[w]) = (left_r, left_g, left_b);
-        std::mem::swap(&mut row_err, &mut next_err);
+        std::mem::swap(&mut self.above, &mut self.below);
     }
-    z.finish()
 }
 
 const OFF_FRAME: f64 = -2.0;

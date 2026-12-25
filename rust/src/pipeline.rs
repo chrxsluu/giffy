@@ -1,14 +1,13 @@
 use crate::align::{analysis_copy, apply_gains, crop_boxes, find, gains, refine, scaled_height};
-use crate::core::{self, EMPTY, LUT_SIZE, Pal};
-use crate::image::{Filter, Image, Photo};
-use std::error::Error;
+use crate::core::{self, Bits, LUT_SLICES, Lut, Pal, Strip};
+use crate::image::{Image, Photo, Res};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering::Relaxed};
-
-type Res<T> = Result<T, Box<dyn Error + Send + Sync>>;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 const DITHER_SIXTEENTHS: i32 = 14;
+/// Fixed, so the thread count never changes the file.
+const STRIP_PIXELS: usize = 1 << 18;
 const CROP_WITHOUT_UPSCALING: f64 = 0.15;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -50,9 +49,8 @@ fn load(path: &Path, width: Option<usize>) -> Res<Image<3>> {
         return Ok(photo.decode(None)?.upright(photo.orientation));
     };
     let h = scaled_height(photo.w, photo.h, w);
-    // resized as stored, then turned: the other way round, some pixels round differently from Pillow's
     let (raw_w, raw_h) = if photo.is_sideways() { (h, w) } else { (w, h) };
-    Ok(photo.decode(Some((w, h)))?.resize(raw_w, raw_h, Filter::Lanczos).upright(photo.orientation))
+    Ok(photo.decode(Some((w, h)))?.resize_lanczos(raw_w, raw_h)?.upright(photo.orientation))
 }
 
 fn load_with_crop_room(path: &Path, width: Option<usize>) -> Res<Image<3>> {
@@ -94,7 +92,7 @@ fn aligned_and_even(paths: &[PathBuf], o: &Options) -> Res<Vec<Image<3>>> {
     let (cw, ch) = (frames[0].w, frames[0].h);
     if let Some(w) = o.width.filter(|&w| w != cw) {
         let h = scaled_height(cw, ch, w);
-        frames = par_map(t, frames, |f| f.resize(w, h, Filter::Lanczos));
+        frames = par_map(t, frames, |f| f.resize_lanczos(w, h)).into_iter().collect::<Res<_>>()?;
     }
     Ok(frames)
 }
@@ -113,13 +111,22 @@ pub fn encode(paths: &[PathBuf], o: &Options) -> Res<Vec<u8>> {
     let (rgb, exact) = core::palette(&px, w, h, 256);
     let pal = Pal::new(&rgb).ok_or("empty palette")?;
     let bits = (usize::BITS - (pal.len() - 1).leading_zeros()).max(1);
-    let lut: Box<[AtomicU16; LUT_SIZE]> =
-        (0..LUT_SIZE).map(|_| AtomicU16::new(EMPTY)).collect::<Box<[_]>>().try_into().map_err(|_| "lut size")?;
     let min = bits.max(2);
-    let data = par_map(o.threads, px, |f| {
-        if exact { core::lzw(&core::remap(f, &pal), min) } else { Some(core::encode(f, w, &pal, &lut, min, o.lossy, DITHER_SIXTEENTHS)) }
+    let slices = if exact { 0 } else { LUT_SLICES };
+    let lut = par_map(o.threads, (0..slices).collect(), |i| core::lut_slice(&pal, i)).concat();
+    // few colours make long runs, which strips would cut short
+    let count = if exact { 1 } else { (w * h / STRIP_PIXELS).clamp(1, h) };
+    let strip = |i: usize| Strip { top: h * i / count, bottom: h * (i + 1) / count, last: i + 1 == count };
+    let jobs = px.iter().flat_map(|f| (0..count).map(move |i| (*f, strip(i)))).collect();
+    let mut strips = par_map(o.threads, jobs, |(f, s)| match <&Lut>::try_from(&lut[..]) {
+        Ok(lut) => core::encode(f, w, &pal, lut, min, o.lossy, DITHER_SIXTEENTHS, s),
+        Err(_) => core::encode_exact(f, &pal, min),
     });
-    let data: Vec<Vec<u8>> = data.into_iter().collect::<Option<_>>().ok_or("index too big")?;
+    let mut by_frame: Vec<Vec<Bits>> = Vec::new();
+    while !strips.is_empty() {
+        by_frame.push(strips.drain(..count).collect());
+    }
+    let data = par_map(o.threads, by_frame, |f| core::join(&f, min));
 
     let mut out = Vec::with_capacity(data.iter().map(Vec::len).sum::<usize>() * 2 + 1024);
     out.extend(b"GIF89a");

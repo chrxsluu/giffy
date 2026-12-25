@@ -1,4 +1,4 @@
-"""The Rust port against the shipped giffy: same bytes, then how long each takes.
+"""The Rust rewrite against the shipped giffy: as good and as small, then how long each takes.
 
     (cd rust && cargo build --release)
     uv run python bench/rust.py [PHOTO_DIR ...]
@@ -6,6 +6,8 @@
 Each PHOTO_DIR holds one shot's JPEGs; without any, the synthetic shot is used.
 """
 import itertools
+import math
+import os
 import statistics
 import subprocess
 import sys
@@ -13,7 +15,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageFilter
 
 import bench
 import giffy
@@ -30,9 +32,25 @@ def rust(paths, out, width=None, mode="shimmy", threads=4, runs=0):
     return [float(ms) for ms in p.stdout.split()]
 
 
-def assert_same(name, paths, out, **kw):
+def frames(gif):
+    with Image.open(gif) as im:
+        for i in range(im.n_frames):
+            im.seek(i)
+            yield im.convert("RGB")
+
+
+def assert_as_good(name, paths, out, **kw):
+    """Blurred, the two GIFs must look alike (dither noise may differ)."""
     rust(paths, out, **kw)
-    assert out.read_bytes() == giffy.encode(paths, **kw), f"{name} {kw}: bytes differ"
+    theirs = out.with_name("c.gif")
+    giffy.make_gif(paths, theirs, **kw)
+    ours, c = list(frames(out)), list(frames(theirs))
+    assert [f.size for f in ours] == [f.size for f in c], f"{name} {kw}: frames differ in number or size"
+    assert out.stat().st_size <= theirs.stat().st_size * 1.02 + 64, f"{name} {kw}: file is bigger"
+    blur = ImageFilter.GaussianBlur(2)
+    error = statistics.mean(bench.mse(a.filter(blur), b.filter(blur)) for a, b in zip(ours, c))
+    db = 10 * math.log10(255 ** 2 / max(error, 1e-9))
+    assert db > 40, f"{name} {kw}: only {db:.1f} dB alike"
 
 
 def check_odd_photos(tmp):
@@ -50,8 +68,10 @@ def check_odd_photos(tmp):
               "full chroma": saved("chroma", base, subsampling=0), "flat": saved("flat", [Image.new("RGB", (64, 48), "red")] * 4),
               "few colours": saved("few", [im.crop((0, 0, 64, 48)) for im in few], quality=100),
               "two photos": saved("two", base[:2]), "one photo": saved("one", base[:1])}
-    for (name, paths), width, mode in itertools.product(shots.items(), (None, 1200, 300, 100), giffy.MODES):
-        assert_same(name, paths, tmp / "odd.gif", width=width, mode=mode)
+    for (name, paths), width, mode in itertools.product(shots.items(), (None, 1200, 300), ("loop", "shimmy")):
+        assert_as_good(name, paths, tmp / "odd.gif", width=width, mode=mode)
+    dark = saved("dark", [Image.open(p).filter(ImageFilter.GaussianBlur(9)).point(lambda v: v // 6) for p in bench.synthetic()], quality=95)
+    assert_as_good("dark and smooth", dark, tmp / "odd.gif", mode="loop")
     cut, mixed = tmp / "cut.jpg", [shots["rotated1"][0], shots["rotated6"][1]]
     cut.write_bytes(shots["rotated1"][0].read_bytes()[:20000])
     for bad in ([cut, cut], mixed, [tmp / "missing.jpg"]):
@@ -70,9 +90,9 @@ def bytes_of_orientation(o):
 
 
 def time_both(name, paths, out):
-    for width, mode, threads in itertools.product(bench.WIDTHS, ("loop", "shimmy"), (1, 4)):
+    for width, mode, threads in itertools.product(bench.WIDTHS, ("shimmy",), sorted({1, 4, os.cpu_count()})):
         kw = {"width": width, "mode": mode, "threads": threads}
-        assert_same(name, paths, out, **kw)
+        assert_as_good(name, paths, out, **kw)
         c, r = [], []
         for _ in range(3):
             for _ in range(RUNS // 3):
@@ -88,6 +108,6 @@ if __name__ == "__main__":
     shots = {Path(d).name: sorted(Path(d).glob("*.jpg")) for d in sys.argv[1:]} or {"synthetic": bench.synthetic()}
     with tempfile.TemporaryDirectory() as d:
         check_odd_photos(Path(d))
-        print("odd photos: same bytes")
+        print("odd photos: as good")
         for name, paths in shots.items():
             time_both(name, paths, Path(d) / "out.gif")

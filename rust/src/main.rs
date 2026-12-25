@@ -7,7 +7,7 @@ const USAGE: &str = "giffy-rs OUT.gif PHOTO.jpg... [--mode normal|loop|shimmy] [
 
 fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let mut o = Options { mode: Mode::Shimmy, width: None, delay_ms: 100, lossy: 4.0, threads: cores.min(4) };
+    let mut o = Options { mode: Mode::Shimmy, width: None, delay_ms: 100, lossy: 4.0, threads: cores };
     let (mut paths, mut bench) = (Vec::<PathBuf>::new(), 0);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {

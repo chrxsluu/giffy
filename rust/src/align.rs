@@ -1,5 +1,5 @@
 use crate::core::{Match, Search, match_patch};
-use crate::image::{Filter, Image};
+use crate::image::Image;
 use std::f64::consts::PI;
 
 const ANALYSIS_WIDTH: usize = 320;
@@ -38,7 +38,7 @@ pub fn analysis_copy(f: &Rgb) -> Rgb {
     let aw = ANALYSIS_WIDTH.min(f.w);
     let ah = scaled_height(f.w, f.h, aw);
     let shrink = (f.w / aw).min(f.h / ah);
-    if shrink > 1 { f.reduce(shrink).resize(aw, ah, Filter::Box) } else { f.resize(aw, ah, Filter::Box) }
+    if shrink > 1 { f.reduce(shrink).resize_box(aw, ah) } else { f.resize_box(aw, ah) }
 }
 
 fn corner_near(l: &Luma, cx: f64, cy: f64, p: usize) -> (usize, usize) {
@@ -209,7 +209,7 @@ pub fn crop_boxes(w: usize, h: usize, shifts: &[(i64, i64)]) -> Option<Vec<[usiz
 pub fn gains(frames: &[Rgb]) -> Vec<[f64; 3]> {
     let to = MEASURE_WIDTH.min(frames[0].w);
     let size = scaled_height(frames[0].w, frames[0].h, to);
-    let small: Vec<Rgb> = frames.iter().map(|f| f.resize(to, size, Filter::Box)).collect();
+    let small: Vec<Rgb> = frames.iter().map(|f| f.resize_box(to, size)).collect();
     let n = frames.len();
     let mut out = vec![[1.0; 3]; n];
     for c in 0..3 {

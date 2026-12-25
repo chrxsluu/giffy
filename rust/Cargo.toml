@@ -4,26 +4,17 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 
-[lib]
-name = "giffy_rs"
-crate-type = ["rlib", "cdylib"]
-
 [[bin]]
 name = "giffy-rs"
 path = "src/main.rs"
-required-features = ["app"]
-
-[features]
-default = ["app"]
-app = ["dep:libjpeg-turbo-rs"]
-python = ["dep:pyo3"]
 
 [dependencies]
-pyo3 = { version = "0.30", optional = true, features = ["extension-module"] }
-libjpeg-turbo-rs = { version = "0.10.2", optional = true }
+fast_image_resize = "6.2"
+libjpeg-turbo-rs = "0.10.2"
 
 [profile.release]
 opt-level = 3
 lto = "fat"
 codegen-units = 1
 panic = "abort"
+

@@ -1,6 +1,8 @@
-//! What giffy used Pillow for. Resize, reduce and luma round exactly like Pillow's C code.
 use libjpeg_turbo_rs::{PixelFormat, ScalingFactor, decode::pipeline::Decoder};
+use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer, images as fir};
 use std::error::Error;
+
+pub type Res<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 pub const MAX_PIXELS: usize = 50_000_000;
 
@@ -12,48 +14,22 @@ pub struct Image<const C: usize> {
     pub data: Vec<u8>,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub enum Filter {
-    Box,
-    Lanczos,
-}
-
-impl Filter {
-    fn support(self) -> f64 {
-        if self == Filter::Box { 0.5 } else { 3.0 }
-    }
-
-    fn at(self, x: f64) -> f64 {
-        let sinc = |x: f64| {
-            if x == 0.0 {
-                return 1.0;
-            }
-            let x = x * std::f64::consts::PI;
-            x.sin() / x
-        };
-        match self {
-            Filter::Box => (x > -0.5 && x <= 0.5) as u8 as f64,
-            Filter::Lanczos if (-3.0..3.0).contains(&x) => sinc(x) * sinc(x / 3.0),
-            Filter::Lanczos => 0.0,
-        }
-    }
-}
-
 const PRECISION: u32 = 22;
 const HALF: i32 = 1 << (PRECISION - 1);
 
 /// Per output pixel: the first input pixel and the fixed-point weights.
-fn weights(from: usize, to: usize, filter: Filter) -> Vec<(usize, Vec<i32>)> {
+fn weights(from: usize, to: usize) -> Vec<(usize, Vec<i32>)> {
     let scale = from as f64 / to as f64;
     let filterscale = scale.max(1.0);
-    let support = filter.support() * filterscale;
+    let support = 0.5 * filterscale;
     let ss = 1.0 / filterscale;
+    let inside = |x: f64| (x > -0.5 && x <= 0.5) as u8 as f64;
     (0..to)
         .map(|xx| {
             let center = (xx as f64 + 0.5) * scale;
             let first = ((center - support + 0.5) as i64).max(0) as usize;
             let past = ((center + support + 0.5) as usize).min(from);
-            let k: Vec<f64> = (first..past).map(|x| filter.at((x as f64 - center + 0.5) * ss)).collect();
+            let k: Vec<f64> = (first..past).map(|x| inside((x as f64 - center + 0.5) * ss)).collect();
             let sum: f64 = k.iter().sum();
             let fixed = |v: f64| {
                 let v = if sum != 0.0 { v * (1.0 / sum) } else { v } * (1i32 << PRECISION) as f64;
@@ -69,14 +45,14 @@ fn to_byte(sum: i32) -> u8 {
 }
 
 impl<const C: usize> Image<C> {
-    pub fn resize(&self, w: usize, h: usize, filter: Filter) -> Image<C> {
+    pub fn resize_box(&self, w: usize, h: usize) -> Image<C> {
         if (w, h) == (self.w, self.h) {
             return self.clone();
         }
         let wide;
         let mut src = self;
         if w != self.w {
-            let ws = weights(self.w, w, filter);
+            let ws = weights(self.w, w);
             let mut data = vec![0u8; w * self.h * C];
             for (row, out) in self.data.chunks_exact(self.w * C).zip(data.chunks_exact_mut(w * C)) {
                 let row = row.as_chunks::<C>().0;
@@ -98,7 +74,7 @@ impl<const C: usize> Image<C> {
         }
         let mut data = vec![0u8; w * h * C];
         let mut sums = vec![0i32; w * C];
-        for ((first, k), out) in weights(src.h, h, filter).iter().zip(data.chunks_exact_mut(w * C)) {
+        for ((first, k), out) in weights(src.h, h).iter().zip(data.chunks_exact_mut(w * C)) {
             sums.fill(HALF);
             for (row, &k) in src.data[first * w * C..].chunks_exact(w * C).zip(k) {
                 for (s, &p) in sums.iter_mut().zip(row) {
@@ -174,6 +150,18 @@ impl<const C: usize> Image<C> {
 }
 
 impl Image<3> {
+    pub fn resize_lanczos(&self, w: usize, h: usize) -> Res<Image<3>> {
+        if (w, h) == (self.w, self.h) {
+            return Ok(self.clone());
+        }
+        let mut data = vec![0; w * h * 3];
+        let from = fir::ImageRef::new(self.w as u32, self.h as u32, &self.data, PixelType::U8x3)?;
+        let mut to = fir::Image::from_slice_u8(w as u32, h as u32, &mut data, PixelType::U8x3)?;
+        let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3));
+        Resizer::new().resize(&from, &mut to, &options)?;
+        Ok(Image { w, h, data })
+    }
+
     pub fn luma(&self) -> Image<1> {
         let l = |p: &[u8; 3]| (p[0] as u32 * 19595 + p[1] as u32 * 38470 + p[2] as u32 * 7471 + 0x8000) >> 16;
         Image { w: self.w, h: self.h, data: self.data.as_chunks::<3>().0.iter().map(|p| l(p) as u8).collect() }
@@ -189,7 +177,7 @@ pub struct Photo {
 }
 
 impl Photo {
-    pub fn open(path: &std::path::Path) -> Result<Photo, Box<dyn Error + Send + Sync>> {
+    pub fn open(path: &std::path::Path) -> Res<Photo> {
         let jpeg = std::fs::read(path)?;
         let head = Decoder::new(&jpeg)?;
         let (w, h) = (head.header().width as usize, head.header().height as usize);
@@ -209,7 +197,7 @@ impl Photo {
     }
 
     /// The pixels as stored; decodes at 1/2, 1/4 or 1/8 size when that still covers `at_least` (as shown).
-    pub fn decode(&self, at_least: Option<(usize, usize)>) -> Result<Image<3>, Box<dyn Error + Send + Sync>> {
+    pub fn decode(&self, at_least: Option<(usize, usize)>) -> Res<Image<3>> {
         let shrink = at_least.map_or(1, |(w, h)| (self.w / w).min(self.h / h));
         let denominator = [8, 4, 2].into_iter().find(|&d| shrink >= d as usize).unwrap_or(1);
         let mut d = Decoder::new(&self.jpeg)?;
