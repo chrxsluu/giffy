@@ -81,7 +81,7 @@ def _photo(src: Source):
     try:
         from PIL import Image
     except ImportError:
-        raise ValueError(f"{src} is not a JPEG or PNG file; install Pillow to use other kinds") from None
+        raise OSError(f"{src} is not a JPEG or PNG file; install Pillow to use other kinds") from None
     with Image.open(src) as im:
         return _pixels(im)
 

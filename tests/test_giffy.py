@@ -215,17 +215,21 @@ def test_other_files_and_pillow_modes_load(tmp_path):
 
 def test_works_without_pillow(tmp_path):
     paths = save_all(tmp_path, scene(64, 48, n=2)) + save_all(tmp_path, scene(64, 48, n=1), "bmp")
+    for name, data in [("empty.jpg", b""), ("text.jpg", b"not a photo")]:
+        (tmp_path / name).write_bytes(data)
+        paths.append(tmp_path / name)
     code = """if True:
         import sys
         sys.modules["PIL"] = None  # as if it weren't installed
         import giffy
         assert giffy.encode(sys.argv[1:3])[:6] == b"GIF89a"
-        try:
-            giffy.encode(sys.argv[3:])
-        except ValueError as e:
-            assert "Pillow" in str(e)
-        else:
-            raise SystemExit("a BMP needs Pillow")
+        for unreadable in sys.argv[3:]:
+            try:
+                giffy.encode([unreadable])
+            except OSError as e:
+                assert "Pillow" in str(e)
+            else:
+                raise SystemExit(unreadable + " was accepted")
     """
     subprocess.run([sys.executable, "-c", code, *map(str, paths)], check=True)
 

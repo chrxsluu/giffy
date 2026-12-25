@@ -55,7 +55,7 @@ def test_versions_compare_as_numbers():
     dict(readme=INSTALL.format("v0.2.0") + "Install (git+https://github.com/chrxsluu/giffy@v0.2.0), as in giffy@v0.2.0.\n"),
     dict(readme=INSTALL.format("v0.2.0") + "Or git+https://github.com/chrxsluu/giffy@v0.2.0.\n"),
     dict(readme=INSTALL.format("v0.2.0") + WHEELS.format("v0.2.0")),
-    dict(readme=INSTALL.format("v0.2.0") + "".join(f"See {a}https://github.com/chrxsluu/giffy/releases/expanded_assets/v0.2.0{b}\n" for a, b in ["()", "``", (" ", ".")])),
+    dict(readme=INSTALL.format("v0.2.0") + "".join(f"See {a}https://github.com/chrxsluu/giffy/releases/expanded_assets/v0.2.0{b}\n" for a, b in ["()", "``", (" ", "."), ("**", "**"), ('<a href="', '">files</a>')])),
     dict(readme=INSTALL.format("v0.2.0") + "See the [0.1.1 notes](https://github.com/chrxsluu/giffy/releases/tag/v0.1.1) and the [newest release](https://github.com/chrxsluu/giffy/releases/latest).\n"),
     dict(readme=INSTALL.format("v0.2.0") + "curl -LO https://github.com/chrxsluu/giffy/releases/download/v0.2.0/giffy-x86_64-unknown-linux-gnu.tar.gz\n"),
     dict(readme=INSTALL.replace("giffy@", "giffy.git@").format("v0.2.0")),
