@@ -1,8 +1,10 @@
 use crate::core::{Match, Search, match_patch};
 use crate::image::Image;
+use crate::jpeg::Plane;
+use rayon::prelude::*;
 use std::f64::consts::PI;
 
-const ANALYSIS_WIDTH: usize = 320;
+pub const ANALYSIS_WIDTH: usize = 320;
 const PATCH_SIDE_FRAC: f64 = 0.10;
 const SEARCH_X_FRAC_PER_LENS: f64 = 0.12;
 const SEARCH_Y_FRAC: f64 = 0.06;
@@ -34,11 +36,14 @@ pub struct Alignment {
     pub shifts: Vec<(f64, f64)>,
 }
 
-pub fn analysis_copy(f: &Rgb) -> Rgb {
-    let aw = ANALYSIS_WIDTH.min(f.w);
-    let ah = scaled_height(f.w, f.h, aw);
-    let shrink = (f.w / aw).min(f.h / ah);
-    if shrink > 1 { f.reduce(shrink).resize_box(aw, ah) } else { f.resize_box(aw, ah) }
+impl Plane {
+    /// The plane at the size alignment works at, for a photo of w x h.
+    pub fn analysis_copy(&self, w: usize, h: usize) -> Luma {
+        let aw = ANALYSIS_WIDTH.min(w);
+        let ah = scaled_height(w, h, aw);
+        let shrink = (self.w / aw).min(self.h / ah);
+        if shrink > 1 { self.reduce(shrink).resize_box(aw, ah) } else { self.packed().resize_box(aw, ah) }
+    }
 }
 
 fn corner_near(l: &Luma, cx: f64, cy: f64, p: usize) -> (usize, usize) {
@@ -98,10 +103,9 @@ fn from_evenly_spaced_neighbours(shifts: &[Option<(i64, i64)>], lens: usize, ref
 }
 
 /// Lines the frames up on the centre; None when nothing matches well enough.
-pub fn find(smalls: &[Rgb]) -> Option<Alignment> {
-    let n = smalls.len();
+pub fn find(lum: &[&Luma]) -> Option<Alignment> {
+    let n = lum.len();
     let reference = n.checked_sub(1)? / 2;
-    let lum: Vec<Luma> = smalls.iter().map(Image::luma).collect();
     let (aw, ah) = (lum[0].w, lum[0].h);
     let p = round(PATCH_SIDE_FRAC * ANALYSIS_WIDTH as f64) as usize;
     if n < 2 || aw.min(ah) < 2 * p {
@@ -109,15 +113,15 @@ pub fn find(smalls: &[Rgb]) -> Option<Alignment> {
     }
     let ry = round(SEARCH_Y_FRAC * ah as f64).max(1) as usize;
     let rx = |steps: usize| round(SEARCH_X_FRAC_PER_LENS * aw as f64 * steps as f64).max(1) as usize;
-    let at = nearest_detail(&lum[reference], 0.5 * aw as f64, 0.5 * ah as f64, p, rx(1), ry)?;
+    let at = nearest_detail(lum[reference], 0.5 * aw as f64, 0.5 * ah as f64, p, rx(1), ry)?;
     let mut shifts = vec![None; n];
     shifts[reference] = Some((0, 0));
-    for i in (0..n).filter(|&i| i != reference) {
-        let m = match_centred(&lum[reference], &lum[i], at, p, rx(i.abs_diff(reference)), ry);
+    shifts.par_iter_mut().enumerate().filter(|(i, _)| *i != reference).for_each(|(i, shift)| {
+        let m = match_centred(lum[reference], lum[i], at, p, rx(i.abs_diff(reference)), ry);
         if m.best >= MATCH_SCORE_MIN && m.best - m.second >= MATCH_LEAD_MIN && !m.edge {
-            shifts[i] = Some((m.dx, m.dy));
+            *shift = Some((m.dx, m.dy));
         }
-    }
+    });
     let bad: Vec<usize> = (0..n).filter(|&i| shifts[i].is_none()).collect();
     match bad[..] {
         [] => {}
@@ -133,7 +137,7 @@ pub fn find(smalls: &[Rgb]) -> Option<Alignment> {
     })
 }
 
-fn match_near(a: &Rgb, b: &Rgb, (x, y): (i64, i64), p: i64, (dx0, dy0): (i64, i64), r: i64, k: i64) -> Option<(i64, i64)> {
+fn match_near(a: &Plane, b: &Plane, (x, y): (i64, i64), p: i64, (dx0, dy0): (i64, i64), r: i64, k: i64) -> Option<(i64, i64)> {
     let before = |at: i64, d: i64| (at / k).min(((r + 1) * k - d.min(0) + k - 1) / k);
     let (ml, mt) = (before(x, dx0), before(y, dy0));
     let (left, top) = (x - ml * k, y - mt * k);
@@ -144,9 +148,9 @@ fn match_near(a: &Rgb, b: &Rgb, (x, y): (i64, i64), p: i64, (dx0, dy0): (i64, i6
         return None;
     }
     let area = [left, top, left + cols * k, top + rows * k].map(|v| v as usize);
-    let shrunk = |f: &Rgb| {
-        let l = f.crop(area).luma();
-        if k > 1 { l.reduce(k as usize) } else { l }
+    let shrunk = |f: &Plane| {
+        let l = f.crop(area);
+        if k > 1 { Plane::from(l).reduce(k as usize) } else { l }
     };
     let (ra, rb) = (shrunk(a), shrunk(b));
     let s = Search {
@@ -163,7 +167,7 @@ fn match_near(a: &Rgb, b: &Rgb, (x, y): (i64, i64), p: i64, (dx0, dy0): (i64, i6
 }
 
 /// The shifts in full-size pixels.
-pub fn refine(frames: &[Rgb], al: &Alignment) -> Vec<(i64, i64)> {
+pub fn refine(frames: &[&Plane], al: &Alignment) -> Vec<(i64, i64)> {
     let (w, h) = (frames[0].w, frames[0].h);
     let aw = ANALYSIS_WIDTH.min(w);
     let patch = round(PATCH_SIDE_FRAC * ANALYSIS_WIDTH as f64) as f64;
@@ -179,14 +183,14 @@ pub fn refine(frames: &[Rgb], al: &Alignment) -> Vec<(i64, i64)> {
         }
         let mut d = (round(al.shifts[i].0 * w as f64), round(al.shifts[i].1 * h as f64));
         for &(k, r) in &steps {
-            match match_near(&frames[al.reference], &frames[i], at, p, d, r, k) {
+            match match_near(frames[al.reference], frames[i], at, p, d, r, k) {
                 Some(m) => d = m,
                 None => break,
             }
         }
         d
     };
-    (0..frames.len()).map(fine).collect()
+    (0..frames.len()).into_par_iter().map(fine).collect()
 }
 
 /// Each frame's part of the shared area, in the frames' own shape. None when they don't overlap.
@@ -209,7 +213,7 @@ pub fn crop_boxes(w: usize, h: usize, shifts: &[(i64, i64)]) -> Option<Vec<[usiz
 pub fn gains(frames: &[Rgb]) -> Vec<[f64; 3]> {
     let to = MEASURE_WIDTH.min(frames[0].w);
     let size = scaled_height(frames[0].w, frames[0].h, to);
-    let small: Vec<Rgb> = frames.iter().map(|f| f.resize_box(to, size)).collect();
+    let small: Vec<Rgb> = frames.par_iter().map(|f| f.resize_box(to, size)).collect();
     let n = frames.len();
     let mut out = vec![[1.0; 3]; n];
     for c in 0..3 {
@@ -237,17 +241,8 @@ pub fn gains(frames: &[Rgb]) -> Vec<[f64; 3]> {
 }
 
 fn median(v: &mut [f64]) -> f64 {
-    v.sort_unstable_by(f64::total_cmp);
     let mid = v.len() / 2;
-    if v.len() % 2 == 1 { v[mid] } else { (v[mid - 1] + v[mid]) / 2.0 }
-}
-
-pub fn apply_gains(f: &mut Rgb, g: [f64; 3]) {
-    if g == [1.0; 3] {
-        return;
-    }
-    let lut = g.map(|k| std::array::from_fn::<u8, 256, _>(|v| round(v as f64 * k).min(255) as u8));
-    for px in f.data.as_chunks_mut::<3>().0 {
-        *px = std::array::from_fn(|c| lut[c][px[c] as usize]);
-    }
+    let even = v.len().is_multiple_of(2);
+    let (below, &mut middle, _) = v.select_nth_unstable_by(mid, f64::total_cmp);
+    if even { (below.iter().fold(f64::MIN, |a, &b| a.max(b)) + middle) / 2.0 } else { middle }
 }

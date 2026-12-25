@@ -1,4 +1,5 @@
-use libjpeg_turbo_rs::{PixelFormat, ScalingFactor, decode::pipeline::Decoder};
+use libjpeg_turbo_rs::{PixelFormat, decode::pipeline::Decoder};
+use crate::jpeg::{self, Jpeg, Plane};
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer, images as fir};
 use std::error::Error;
 
@@ -88,32 +89,6 @@ impl<const C: usize> Image<C> {
         Image { w, h, data }
     }
 
-    /// Box average of k x k blocks; the last column and row average what's left.
-    pub fn reduce(&self, k: usize) -> Image<C> {
-        let (w, h) = (self.w.div_ceil(k), self.h.div_ceil(k));
-        let mut data = Vec::with_capacity(w * h * C);
-        let mut sums = vec![[0u32; C]; w];
-        for rows in self.data.chunks(self.w * C * k) {
-            sums.fill([0; C]);
-            for row in rows.chunks_exact(self.w * C) {
-                for (s, block) in sums.iter_mut().zip(row.as_chunks::<C>().0.chunks(k)) {
-                    for px in block {
-                        for c in 0..C {
-                            s[c] += px[c] as u32;
-                        }
-                    }
-                }
-            }
-            let tall = rows.len() / (self.w * C);
-            for (i, s) in sums.iter().enumerate() {
-                let n = (tall * k.min(self.w - i * k)) as u32;
-                let mul = ((1u64 << 32) as f64 / (n as f64 * 256.0)) as u32;
-                data.extend(s.map(|v| ((v + n / 2).wrapping_mul(mul) >> 24) as u8));
-            }
-        }
-        Image { w, h, data }
-    }
-
     /// left, top, right, bottom
     pub fn crop(&self, [l, t, r, b]: [usize; 4]) -> Image<C> {
         let mut data = Vec::with_capacity((r - l) * (b - t) * C);
@@ -122,88 +97,123 @@ impl<const C: usize> Image<C> {
         }
         Image { w: r - l, h: b - t, data }
     }
+}
 
-    pub fn upright(self, orientation: u8) -> Image<C> {
+impl Plane {
+    /// Box average of k x k blocks; the last column and row average what's left.
+    pub fn reduce(&self, k: usize) -> Image<1> {
+        let (w, h) = (self.w.div_ceil(k), self.h.div_ceil(k));
+        let mut data = Vec::with_capacity(w * h);
+        let (mut sums, mut down) = (vec![0u32; w], vec![0u32; self.w]);
+        for top in (0..self.h).step_by(k) {
+            let tall = k.min(self.h - top);
+            // down first, so whole rows are added at a time
+            down.fill(0);
+            for y in top..top + tall {
+                down.iter_mut().zip(self.row(y)).for_each(|(d, &v)| *d += v as u32);
+            }
+            for (s, block) in sums.iter_mut().zip(down.chunks(k)) {
+                *s = block.iter().sum();
+            }
+            for (i, s) in sums.iter().enumerate() {
+                let n = (tall * k.min(self.w - i * k)) as u32;
+                data.push(((s + n / 2) / n) as u8);
+            }
+        }
+        Image { w, h, data }
+    }
+
+    /// left, top, right, bottom
+    pub fn crop(&self, [l, t, r, b]: [usize; 4]) -> Image<1> {
+        Image { w: r - l, h: b - t, data: (t..b).flat_map(|y| &self.row(y)[l..r]).copied().collect() }
+    }
+
+    /// The part of the plane that covers `area` (left, top, right, bottom) of a photo of `full` size, at w x h.
+    pub fn resized(&self, area: [usize; 4], full: (usize, usize), w: usize, h: usize) -> Res<Plane> {
+        // halved chroma covers exactly half the photo's width, even when its own is rounded up
+        let scale = |own: usize, full: usize| if own == full { 1.0 } else { 0.5 };
+        let (sx, sy) = (scale(self.w, full.0), scale(self.h, full.1));
+        let [l, t, r, b] = area.map(|v| v as f64);
+        let from = fir::ImageRef::new(self.stride as u32, self.h as u32, &self.data[..self.stride * self.h], PixelType::U8)?;
+        let mut data = vec![0; w * h];
+        let mut to = fir::Image::from_slice_u8(w as u32, h as u32, &mut data, PixelType::U8)?;
+        let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3)).crop(l * sx, t * sy, (r - l) * sx, (b - t) * sy);
+        Resizer::new().resize(&from, &mut to, &options)?;
+        Ok(Plane { w, h, stride: w, data })
+    }
+
+    fn upright(self, orientation: u8) -> Plane {
         if !(2..=8).contains(&orientation) {
             return self;
         }
         let (sw, sh) = (self.w, self.h);
         let (w, h) = if orientation >= 5 { (sh, sw) } else { (sw, sh) };
-        let px = self.data.as_chunks::<C>().0;
-        let mut data = Vec::with_capacity(self.data.len());
+        let mut data = Vec::with_capacity(w * h);
         for y in 0..h {
-            for x in 0..w {
-                let (sx, sy) = match orientation {
-                    2 => (sw - 1 - x, y),
-                    3 => (sw - 1 - x, sh - 1 - y),
-                    4 => (x, sh - 1 - y),
-                    5 => (y, x),
-                    6 => (y, sh - 1 - x),
-                    7 => (sw - 1 - y, sh - 1 - x),
-                    _ => (sw - 1 - y, x),
-                };
-                data.extend_from_slice(&px[sy * sw + sx]);
-            }
+            // the first pixel's place in the stored plane, and the step to the next
+            let (x0, y0, dx, dy) = match orientation {
+                2 => (sw - 1, y, -1, 0),
+                3 => (sw - 1, sh - 1 - y, -1, 0),
+                4 => (0, sh - 1 - y, 1, 0),
+                5 => (y, 0, 0, 1),
+                6 => (y, sh - 1, 0, -1),
+                7 => (sw - 1 - y, sh - 1, 0, -1),
+                _ => (sw - 1 - y, 0, 0, 1),
+            };
+            let (start, step) = ((y0 * self.stride + x0) as isize, dy * self.stride as isize + dx);
+            data.extend((0..w as isize).map(|x| self.data[(start + x * step) as usize]));
         }
-        Image { w, h, data }
-    }
-}
-
-impl Image<3> {
-    pub fn resize_lanczos(&self, w: usize, h: usize) -> Res<Image<3>> {
-        if (w, h) == (self.w, self.h) {
-            return Ok(self.clone());
-        }
-        let mut data = vec![0; w * h * 3];
-        let from = fir::ImageRef::new(self.w as u32, self.h as u32, &self.data, PixelType::U8x3)?;
-        let mut to = fir::Image::from_slice_u8(w as u32, h as u32, &mut data, PixelType::U8x3)?;
-        let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3));
-        Resizer::new().resize(&from, &mut to, &options)?;
-        Ok(Image { w, h, data })
-    }
-
-    pub fn luma(&self) -> Image<1> {
-        let l = |p: &[u8; 3]| (p[0] as u32 * 19595 + p[1] as u32 * 38470 + p[2] as u32 * 7471 + 0x8000) >> 16;
-        Image { w: self.w, h: self.h, data: self.data.as_chunks::<3>().0.iter().map(|p| l(p) as u8).collect() }
+        Plane { w, h, stride: w, data }
     }
 }
 
 /// A photo's bytes with its size as shown (after EXIF rotation).
 pub struct Photo {
-    jpeg: Vec<u8>,
-    pub orientation: u8,
+    bytes: Vec<u8>,
+    /// None for the kinds only the library reads, such as progressive ones.
+    pub jpeg: Option<Jpeg>,
+    orientation: u8,
     pub w: usize,
     pub h: usize,
 }
 
 impl Photo {
     pub fn open(path: &std::path::Path) -> Res<Photo> {
-        let jpeg = std::fs::read(path)?;
-        let head = Decoder::new(&jpeg)?;
+        let bytes = std::fs::read(path)?;
+        let head = Decoder::new_header_only(&bytes, Default::default())?;
         let (w, h) = (head.header().width as usize, head.header().height as usize);
         if !(1..=MAX_PIXELS).contains(&(w * h)) {
             return Err(format!("photo is {w}x{h} = {} pixels; allowed 1..{MAX_PIXELS}", w * h).into());
         }
         let orientation = head.exif_orientation().unwrap_or(1);
-        let mut photo = Photo { jpeg, orientation, w, h };
-        if photo.is_sideways() {
-            (photo.w, photo.h) = (h, w);
+        let (w, h) = if orientation >= 5 { (h, w) } else { (w, h) };
+        Ok(Photo { jpeg: jpeg::parse(&bytes), bytes, orientation, w, h })
+    }
+
+    pub fn upright(&self, planes: [Plane; 3]) -> [Plane; 3] {
+        if self.orientation == 1 {
+            return planes;
         }
-        Ok(photo)
+        // turned, a half-size plane still lines up only if it is exactly half, both ways
+        let (w, h) = (planes[0].w, planes[0].h);
+        planes.map(|p| {
+            let lines_up = (p.w, p.h) == (w, h) || (p.w * 2, p.h * 2) == (w, h);
+            (if lines_up { p } else { p.upsampled(w, h) }).upright(self.orientation)
+        })
     }
 
-    pub fn is_sideways(&self) -> bool {
-        (5..=8).contains(&self.orientation)
-    }
-
-    /// The pixels as stored; decodes at 1/2, 1/4 or 1/8 size when that still covers `at_least` (as shown).
-    pub fn decode(&self, at_least: Option<(usize, usize)>) -> Res<Image<3>> {
-        let shrink = at_least.map_or(1, |(w, h)| (self.w / w).min(self.h / h));
-        let denominator = [8, 4, 2].into_iter().find(|&d| shrink >= d as usize).unwrap_or(1);
-        let mut d = Decoder::new(&self.jpeg)?;
+    /// Any JPEG, at full size, by way of RGB.
+    pub fn decode_any(&self) -> Res<[Plane; 3]> {
+        let mut d = Decoder::new(&self.bytes)?;
         d.set_output_format(PixelFormat::Rgb);
-        d.set_scale(ScalingFactor::try_new(1, denominator)?);
         let im = d.decode_image()?;
-        Ok(Image { w: im.width, h: im.height, data: im.into_vec() })
+        let (w, h) = (im.width, im.height);
+        let rgb = im.into_vec();
+        let plane = |r: i32, g: i32, b: i32, add: i32| {
+            let data = rgb.as_chunks::<3>().0.iter().map(|p| ((p[0] as i32 * r + p[1] as i32 * g + p[2] as i32 * b + add) >> 16).clamp(0, 255) as u8).collect();
+            Plane { w, h, stride: w, data }
+        };
+        let middle = (128 << 16) + 32767;
+        Ok([plane(19595, 38470, 7471, 32768), plane(-11059, -21709, 32768, middle), plane(32768, -27439, -5329, middle)])
     }
 }
