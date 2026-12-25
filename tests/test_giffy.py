@@ -307,6 +307,33 @@ def test_files_that_cannot_be_read(tmp_path):
             encode([tmp_path / name])
 
 
+@pytest.mark.parametrize("kw", [{}, dict(restart_marker_rows=1), dict(progressive=True)])
+def test_jpegs_missing_their_last_bytes_are_refused(tmp_path, kw):
+    whole = save_all(tmp_path, scene(400, 300, n=1), **kw)[0].read_bytes()
+    for missing in (3, 10, 60):
+        (tmp_path / "cut.jpg").write_bytes(whole[:-missing])
+        with pytest.raises(OSError):
+            encode([tmp_path / "cut.jpg"])
+
+
+def test_a_jpeg_missing_only_its_end_marker_is_complete(tmp_path):
+    whole, = save_all(tmp_path, scene(400, 300, n=1))
+    (tmp_path / "cut.jpg").write_bytes(whole.read_bytes()[:-2])
+    assert encode([tmp_path / "cut.jpg"]) == encode([whole])
+
+
+def test_png_orientation_after_the_pixels_counts(tmp_path):
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    data = save_all(tmp_path, scene(64, 48, n=1), "png", exif=exif)[0].read_bytes()
+    at = data.index(b"eXIf") - 4
+    chunk = data[at:at + 12 + struct.unpack(">I", data[at:at + 4])[0]]
+    end = data.index(b"IEND") - 4 - len(chunk)
+    moved = data[:at] + data[at + len(chunk):]
+    (tmp_path / "late.png").write_bytes(moved[:end] + chunk + moved[end:])
+    assert encode([tmp_path / "late.png"]) == encode([tmp_path / "lens1.png"])
+
+
 def test_damaged_jpegs_never_crash(tmp_path):
     src = scene(300, 200, n=1)[0]
     kinds = [dict(quality=90), dict(quality=70, subsampling=0), dict(quality=80, restart_marker_rows=1), dict(quality=80, progressive=True)]

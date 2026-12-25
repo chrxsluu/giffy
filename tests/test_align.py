@@ -1,5 +1,6 @@
+import json
 import random
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 import pytest
 from PIL import Image, ImageDraw
@@ -203,6 +204,13 @@ def test_preview_and_full_hold_the_same_point(tmp_path):
     full = encode_shot(frames, width=640, align=preview.alignment)
     assert preview.alignment == full.alignment
     assert holds_still(preview, tmp_path) and holds_still(full, tmp_path)
+
+
+def test_an_alignment_survives_json():
+    frames = parallax(4, 20, 4)
+    preview = encode_shot(frames, width=160)
+    stored = Alignment(**json.loads(json.dumps(asdict(preview.alignment))))
+    assert encode(frames, align=stored) == encode(frames, align=preview.alignment)
 
 
 def test_reused_alignment_must_fit():

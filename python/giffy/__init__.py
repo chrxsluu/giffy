@@ -15,7 +15,7 @@ from __future__ import annotations
 import math
 import os
 import sys
-from dataclasses import astuple, dataclass
+from dataclasses import astuple, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Iterable, Sequence, Union
 
@@ -92,7 +92,8 @@ def _align_for_rust(align):
     if align is ALIGN_BY_MODE:
         return "mode"
     if isinstance(align, Alignment):
-        return astuple(align)
+        # one that has been through JSON holds lists
+        return astuple(replace(align, point=tuple(align.point), shifts=[tuple(s) for s in align.shifts]))
     point = tuple(align)
     if len(point) not in (2, 3):
         raise ValueError(f"align {point} must be (x, y) or (x, y, frame)")

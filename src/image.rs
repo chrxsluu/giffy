@@ -258,6 +258,8 @@ impl Photo {
             check_size(w, h)?;
             let mut data = vec![0; png.output_buffer_size().ok_or_else(|| bad(&"too big"))?];
             let frame = png.next_frame(&mut data).map_err(|e| bad(&e))?;
+            // the orientation may come after the pixels; damage that far on doesn't matter
+            let _ = png.finish();
             let turned = png.info().exif_metadata.as_ref().and_then(|e| orientation(e)).unwrap_or(1);
             let planes = Planes::from_channels(w, h, frame.color_type.samples(), &data[..frame.buffer_size()]);
             return Ok(Photo::new(Stored::Rgb(planes), turned, w, h));
