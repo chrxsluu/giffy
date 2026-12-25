@@ -29,7 +29,7 @@ def changelog_section(changelog: str, version: str) -> list[str]:
     return [line for line in lines if line.strip() and not re.match(r"\[[^\]]+\]: https?://\S+$", line)]
 
 
-def check(pyproject: str, lock: str, readme: str, changelog: str, tags) -> tuple[str, str]:
+def check(pyproject: str, lock: str, cargo: str, cargo_lock: str, readme: str, changelog: str, tags) -> tuple[str, str]:
     version = tomllib.loads(pyproject)["project"]["version"]
     tag = f"v{version}"
     if not numbers(tag):
@@ -39,7 +39,14 @@ def check(pyproject: str, lock: str, readme: str, changelog: str, tags) -> tuple
         raise NotReady(f"{tag} is not newer than {newest}. Raise version in pyproject.toml")
     if next(p["version"] for p in tomllib.loads(lock)["package"] if p["name"] == "giffy") != version:
         raise NotReady("uv.lock has another giffy version. Run uv lock")
+    if tomllib.loads(cargo)["package"]["version"] != version:
+        raise NotReady(f"Cargo.toml has another version. Set it to {version}")
+    if next(p["version"] for p in tomllib.loads(cargo_lock)["package"] if p["name"] == "giffy") != version:
+        raise NotReady("Cargo.lock has another giffy version. Run cargo check")
     installed = re.findall(r"git\+\S*?chrxsluu/giffy(?:\.git)?(?:@([\w.-]*\w))?", readme)
+    files = re.findall(r"chrxsluu/giffy/releases/(?:expanded_assets|download)/([^/\s\"'<*]*)", readme)
+    installed += [version.rstrip(")]}`.,;:!?") for version in files]
+    installed += re.findall(r"chrxsluu/giffy/releases/(latest)/download", readme)
     if set(installed) != {tag}:
         raise NotReady(f"README.md must install giffy@{tag} everywhere, found {[ref or 'no version' for ref in installed]}")
     notes = changelog_section(changelog, version)
@@ -53,7 +60,7 @@ def check(pyproject: str, lock: str, readme: str, changelog: str, tags) -> tuple
 
 if __name__ == "__main__":
     root = Path(__file__).parent.parent
-    files = [(root / name).read_text() for name in ("pyproject.toml", "uv.lock", "README.md", "CHANGELOG.md")]
+    files = [(root / name).read_text() for name in ("pyproject.toml", "uv.lock", "Cargo.toml", "Cargo.lock", "README.md", "CHANGELOG.md")]
     try:
         tag, notes = check(*files, tags=re.findall(r"refs/tags/(\S+)$", sys.stdin.read(), re.M))
     except NotReady as reason:

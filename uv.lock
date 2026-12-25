@@ -13,22 +13,29 @@ wheels = [
 
 [[package]]
 name = "giffy"
-version = "0.1.2"
+version = "0.2.0"
 source = { editable = "." }
-dependencies = [
+
+[package.optional-dependencies]
+pillow = [
     { name = "pillow" },
 ]
 
 [package.dev-dependencies]
 dev = [
+    { name = "pillow" },
     { name = "pytest" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "pillow", specifier = ">=9.4" }]
+requires-dist = [{ name = "pillow", marker = "extra == 'pillow'", specifier = ">=9.4" }]
+provides-extras = ["pillow"]
 
 [package.metadata.requires-dev]
-dev = [{ name = "pytest" }]
+dev = [
+    { name = "pillow", specifier = ">=9.4" },
+    { name = "pytest" },
+]
 
 [[package]]
 name = "iniconfig"

@@ -12,6 +12,18 @@ Versions are MAJOR.MINOR.PATCH:
 
 While the version starts with 0, a MINOR bump may also break callers. The notes say so when it does.
 
+## [0.2.0] - 2026-12-25
+
+- feat: giffy is now written in Rust. Existing calls keep working. The GIFs' bytes change, but they look the same.
+- perf: 2 to 3.4 times as fast on all cores of an M2 Pro: a full-size GIF from four 5 MP photos takes 40 ms instead of 139, and a 1080 px one 27 ms instead of 70. On a 4-core Intel N150 it is about 1.3 times as fast. Files are about the same size. Very dark photos gain less, and at full size on a single thread they are up to 12% slower.
+- perf: installing needs no compiler on Linux (x86-64 and ARM) and Apple silicon: every release has ready-made packages.
+- feat: a standalone `giffy` program, attached to every release, for use without Python.
+- feat: the same photos give the same bytes on every machine, not only for every thread count.
+- feat: `threads` now defaults to one per core instead of at most 4, and `width` can't enlarge a GIF past 50 MP.
+- deps: Pillow is only needed for photos passed as Pillow images, and for files other than JPEG and PNG. The `giffy` command takes JPEG and PNG files.
+- bugfix: photos given as files and as Pillow images can be mixed in one shot, also with a `width`.
+- chore: JPEG, PNG, resizing and encoding all run in Rust; the C encoder is gone. Installing from source now needs Rust instead of a C compiler and Python headers.
+
 ## [0.1.2] - 2026-12-21
 
 - docs: `encode_shot` now says exactly what `lossy` limits: how much further from its dithered target colour a pixel may go to make the file smaller.
@@ -31,7 +43,8 @@ While the version starts with 0, a MINOR bump may also break callers. The notes 
 - feat: `encode_shot` returns the alignment, so the full-size GIF can reuse the preview's.
 - security: photos over 50 MP are rejected from their header, before decoding.
 
-[Unreleased]: https://github.com/chrxsluu/giffy/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/chrxsluu/giffy/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/chrxsluu/giffy/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/chrxsluu/giffy/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/chrxsluu/giffy/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/chrxsluu/giffy/releases/tag/v0.1.0

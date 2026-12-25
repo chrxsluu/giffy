@@ -2,6 +2,9 @@
 
 2026-11-02 · Christopher Luu
 
+> [!NOTE]
+> This report is about the C version, before 0.2.0. See [rust.md](rust.md) for the current one.
+
 giffy is faster than both Pillow baselines in all 27 cases (3 shots × 3 sizes × 3 modes): **4.6–14.6×** faster than plain Pillow and **1.2–3.0×** faster than tuned Pillow. It gives the best perceived quality in every case, and the smallest file in 24 of 27; the three exceptions are the synthetic noise scene at 1080 px, where tuned Pillow is 11–13% smaller.
 
 ## How it was run
@@ -70,4 +73,4 @@ giffy is faster than both Pillow baselines in all 27 cases (3 shots × 3 sizes �
 - **Shimmy** adds 1–11 ms over loop in giffy. When it aligns, the PSNR rises slightly, because the encoder is then measured against the aligned frames it was given.
 - **The synthetic scene at 1080 px** is the only case where tuned Pillow's file is smaller. Its heavy artificial noise suits Pillow's coarser palette, and giffy's GIF is still sharper.
 
-Raw numbers, including plain PSNR for every case, are in `modes.json` beside this report. Rerun with `uv run python bench/modes.py docs/benchmarks/modes.json PHOTO_DIR ...`.
+Raw numbers, including plain PSNR for every case, are in `modes.json` beside this report. To rerun it, check out `v0.1.2` and use `uv run python bench/modes.py docs/benchmarks/modes.json PHOTO_DIR ...`.

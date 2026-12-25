@@ -3,6 +3,7 @@ __pycache__/
 *.so
 build/
 dist/
+target/
 .venv/
 .claude/
 bench/out/

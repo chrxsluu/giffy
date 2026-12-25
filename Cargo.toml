@@ -1,0 +1,26 @@
+[package]
+name = "giffy"
+version = "0.2.0"
+description = "Fast wiggle GIFs that keep the photos' full size and quality"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+[lib]
+name = "giffy"
+crate-type = ["rlib", "cdylib"]
+
+[features]
+python = ["dep:pyo3"]
+
+[dependencies]
+fast_image_resize = "6.2"
+lexopt = "0.3"
+libjpeg-turbo-rs = "0.10.2"
+png = "0.18"
+pyo3 = { version = "0.30", optional = true, features = ["abi3-py311", "extension-module"] }
+rayon = "1.12"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
