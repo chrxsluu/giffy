@@ -21,7 +21,7 @@ Options you pass yourself win over the mode's choices: `order=` sets the playbac
 Releases come with ready-made packages for Linux (x86-64 and ARM, so Raspberry Pi OS too) and Macs with Apple silicon:
 
 ```bash
-pip install --no-index --find-links https://github.com/chrxsluu/giffy/releases/expanded_assets/v0.2.0 giffy
+pip install --no-index --find-links https://github.com/chrxsluu/giffy/releases/expanded_assets/v0.3.0 giffy
 ```
 
 Keep the `--no-index`: giffy isn't on PyPI, so a `giffy` that shows up there one day would be someone else's.
@@ -29,7 +29,7 @@ Keep the `--no-index`: giffy isn't on PyPI, so a `giffy` that shows up there one
 On other machines, or to pin giffy in a project, install from the source. That needs [Rust](https://rustup.rs):
 
 ```bash
-uv add "giffy @ git+https://github.com/chrxsluu/giffy@v0.2.0"     # or: pip install "giffy @ git+https://github.com/chrxsluu/giffy@v0.2.0"
+uv add "giffy @ git+https://github.com/chrxsluu/giffy@v0.3.0"     # or: pip install "giffy @ git+https://github.com/chrxsluu/giffy@v0.3.0"
 ```
 
 Pin a release tag, as above. Every release gets a new MAJOR.MINOR.PATCH version and a `vX.Y.Z` tag (see [CHANGELOG.md](CHANGELOG.md) for what each number means), so moving the pin to a newer tag is enough for `pip install` to pick it up. Pinning a bare commit doesn't work that way: pip keeps whatever giffy it already has with the same version number.

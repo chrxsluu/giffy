@@ -12,7 +12,7 @@ Versions are MAJOR.MINOR.PATCH:
 
 While the version starts with 0, a MINOR bump may also break callers. The notes say so when it does.
 
-## [Unreleased]
+## [0.3.0] - 2026-12-25
 
 - feat: giffy runs as WebAssembly, so a web page can make GIFs on the visitor's own device. Without threads there, it runs on the calling thread. The GIFs are byte-for-byte the same.
 - feat: Rust callers can pass a photo as the bytes of its file, with `Source::Bytes`. Code that matches on every kind of `Source` needs a new arm.
@@ -50,7 +50,8 @@ While the version starts with 0, a MINOR bump may also break callers. The notes 
 - feat: `encode_shot` returns the alignment, so the full-size GIF can reuse the preview's.
 - security: photos over 50 MP are rejected from their header, before decoding.
 
-[Unreleased]: https://github.com/chrxsluu/giffy/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/chrxsluu/giffy/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/chrxsluu/giffy/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/chrxsluu/giffy/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/chrxsluu/giffy/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/chrxsluu/giffy/compare/v0.1.0...v0.1.1
