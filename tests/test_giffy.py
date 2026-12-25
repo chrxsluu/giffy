@@ -155,11 +155,16 @@ def test_progressive_jpegs_look_like_baseline_ones(tmp_path):
 
 def test_jpegs_stored_as_rgb_keep_their_colours(tmp_path):
     src = scene(160, 120, n=1)[0]
-    p, = save_all(tmp_path, [src], quality=95, keep_rgb=True)
-    data = p.read_bytes()
-    adobe = data.index(b"\xff\xee")
-    length = 2 + struct.unpack(">H", data[adobe + 2:adobe + 4])[0]
-    for name, rgb in [("marked.jpg", data), ("by-name.jpg", data[:adobe] + data[adobe + length:])]:
+    # Pillow stores the channels of a YCbCr image as they are, so these are really red, green and blue
+    p, = save_all(tmp_path, [Image.merge("YCbCr", src.split())], quality=95, subsampling=0)
+    data = bytearray(p.read_bytes())
+    assert data[2:4] == b"\xff\xe0"  # the JFIF marker, which would mean YCbCr
+    del data[2:4 + struct.unpack(">H", data[4:6])[0]]
+    marked = data[:2] + b"\xff\xee\x00\x0eAdobe\x00\x64" + bytes(5) + data[2:]
+    frame, scan = data.index(b"\xff\xc0") + 10, data.index(b"\xff\xda") + 5
+    for k, name in enumerate(b"RGB"):
+        data[frame + 3 * k] = data[scan + 2 * k] = name
+    for name, rgb in [("marked.jpg", marked), ("by-name.jpg", data)]:
         (tmp_path / name).write_bytes(rgb)
         assert psnr(decode(encode([tmp_path / name], mode="normal"), tmp_path)[0], src) > 28, name
 
