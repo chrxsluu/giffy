@@ -176,7 +176,8 @@ pub fn parse(b: &[u8]) -> Option<Jpeg> {
     if !matches!((c[0].h, c[0].v), (1, 1) | (2, 1) | (2, 2)) || c[1..].iter().any(|c| (c.h, c.v) != (1, 1)) {
         return None;
     }
-    if c.iter().any(|c| j.dc[c.dc].long.is_empty() || j.ac[c.ac].long.is_empty()) {
+    // no real quantization table starts with 0
+    if c.iter().any(|c| j.dc[c.dc].long.is_empty() || j.ac[c.ac].long.is_empty() || j.quant[c.quant][0] == 0) {
         return None;
     }
     // drop the 0 stuffed after each 0xFF; any marker but a restart ends the scan

@@ -128,6 +128,14 @@ def test_width_resizes_and_default_keeps_size(tmp_path):
             assert g.size == (width, width * 3 // 4 if width % 4 == 0 else round(width * 0.75))
 
 
+def test_the_height_follows_the_photo_not_its_shrunk_decode(tmp_path):
+    # both decode at 1/8 or 1/2 to exactly the width asked for, but one row too tall
+    for size, width, want in [((4000, 3001), 500, (500, 375)), ((1000, 1001), 500, (500, 500))]:
+        photo = Image.new("RGB", size, (90, 120, 200))
+        p, = save_all(tmp_path, [photo])
+        assert [f.size for f in decode(encode([p, photo], width=width, mode="normal"), tmp_path)] == [want] * 2
+
+
 @pytest.mark.parametrize("width", [None, 300, 1000])
 @pytest.mark.parametrize("kw", [dict(subsampling=0), dict(subsampling=1), dict(subsampling=2),
                                 dict(subsampling=2, restart_marker_rows=1), dict(subsampling=0, restart_marker_blocks=3)])
@@ -349,17 +357,30 @@ def peak_memory_mb(photo) -> float:
     return float(subprocess.run([sys.executable, "-c", code, str(photo)], capture_output=True, text=True, check=True).stdout)
 
 
-def test_a_small_jpeg_cannot_fill_the_memory(tmp_path):
+def jpeg_of_tiny_blocks(*sizes) -> bytes:
+    """4 MB of blocks that take 2 bits each, for a photo of each of these sizes in turn."""
     def segment(marker, body):
         return b"\xff" + bytes([marker]) + struct.pack(">H", len(body) + 2) + body
 
-    # 16x16 px, but with 4 MB of blocks that take 2 bits each
     codes = b"\x01" + bytes(15) + b"\x00"
+    frames = b"".join(segment(0xC0, struct.pack(">BHHB", 8, h, w, 3) + b"\x01\x11\x00\x02\x11\x00\x03\x11\x00") for w, h in sizes)
+    return (b"\xff\xd8" + segment(0xDB, b"\x00" + b"\x01" * 64) + frames + segment(0xC4, b"\x00" + codes + b"\x10" + codes)
+            + segment(0xDA, b"\x03\x01\x00\x02\x00\x03\x00\x00\x3f\x00") + bytes(4_000_000) + b"\xff\xd9")
+
+
+@pytest.mark.parametrize("sizes", [[(16, 16)], [(16, 16), (30000, 30000)], [(30000, 30000), (16, 16)]])
+def test_a_small_jpeg_cannot_fill_the_memory(tmp_path, sizes):
     bomb = tmp_path / "bomb.jpg"
-    bomb.write_bytes(b"\xff\xd8" + segment(0xDB, b"\x00" + b"\x01" * 64) + segment(0xC0, b"\x08\x00\x10\x00\x10\x03\x01\x11\x00\x02\x11\x00\x03\x11\x00")
-                     + segment(0xC4, b"\x00" + codes + b"\x10" + codes) + segment(0xDA, b"\x03\x01\x00\x02\x00\x03\x00\x00\x3f\x00")
-                     + bytes(4_000_000) + b"\xff\xd9")
+    bomb.write_bytes(jpeg_of_tiny_blocks(*sizes))
     assert peak_memory_mb(bomb) < 150
+
+
+def test_a_jpeg_without_its_quantization_table_is_refused(tmp_path):
+    data = save_all(tmp_path, scene(64, 48, n=1))[0].read_bytes()
+    at = data.index(b"\xff\xdb")
+    (tmp_path / "no-table.jpg").write_bytes(data[:at] + data[at + 2 + struct.unpack(">H", data[at + 2:at + 4])[0]:])
+    with pytest.raises(OSError):
+        encode([tmp_path / "no-table.jpg"])
 
 
 def test_a_thin_photo_is_not_enlarged_without_end(tmp_path):

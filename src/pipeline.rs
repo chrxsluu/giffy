@@ -227,7 +227,7 @@ fn prepare(sources: &[&Source], width: Option<usize>, align: &Align, even: bool)
             let (cw, ch) = (area[2] - area[0], area[3] - area[1]);
             // uncropped, the photo's own size gives the shape most exactly
             let shape = if boxes.is_some() { (cw, ch) } else { photo.size };
-            let to = width.filter(|&to| to != cw).map(|to| (to, scaled_height(shape.0, shape.1, to)));
+            let to = width.map(|to| (to, scaled_height(shape.0, shape.1, to))).filter(|&to| to != (cw, ch));
             let Some((tw, th)) = to else {
                 return Ok((Frame { left: area[0], top: area[1], w: cw, h: ch, gains, ..Frame::new(photo.planes) }, false));
             };

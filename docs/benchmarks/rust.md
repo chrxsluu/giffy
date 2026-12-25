@@ -38,6 +38,16 @@ A fresh start for every GIF, daylight photos.
 | 1080 px | 117 ms | 59 ms | 35 ms |
 | 320 px | 71 ms | 46 ms | 22 ms |
 
+## Plain Pillow
+
+The same daylight photos through `frames[0].save(out, save_all=True, ...)`, playing 1-2-3-4-3-2, after decoding and resizing with Pillow. One run per shot and size, averaged over the five shots. Pillow doesn't line the photos up or dither.
+
+| GIF size | Plain Pillow |
+|---|---|
+| Full | 2,228 ms |
+| 1080 px | 907 ms |
+| 320 px | 321 ms |
+
 ## Slower hardware
 
 An Intel N150 (4 cores, Linux, 0.1.2 built with gcc), synthetic shot.

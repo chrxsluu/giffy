@@ -44,7 +44,8 @@ def check(pyproject: str, lock: str, cargo: str, cargo_lock: str, readme: str, c
     if next(p["version"] for p in tomllib.loads(cargo_lock)["package"] if p["name"] == "giffy") != version:
         raise NotReady("Cargo.lock has another giffy version. Run cargo check")
     installed = re.findall(r"git\+\S*?chrxsluu/giffy(?:\.git)?(?:@([\w.-]*\w))?", readme)
-    installed += re.findall(r"chrxsluu/giffy/releases/(?:expanded_assets|download)/([^/\s\"']+)", readme)
+    installed += re.findall(r"chrxsluu/giffy/releases/(?:expanded_assets|download|tag)/([\w.-]*\w)", readme)
+    installed += re.findall(r"chrxsluu/giffy/releases/(latest)", readme)
     if set(installed) != {tag}:
         raise NotReady(f"README.md must install giffy@{tag} everywhere, found {[ref or 'no version' for ref in installed]}")
     notes = changelog_section(changelog, version)

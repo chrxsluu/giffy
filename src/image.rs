@@ -269,7 +269,8 @@ impl Photo {
         let (w, h) = (head.header().width as usize, head.header().height as usize);
         check_size(w, h)?;
         let turned = head.exif_orientation().unwrap_or(1);
-        let parsed = jpeg::parse(&bytes).map(Box::new);
+        // a forged file can state two sizes, and only this one was checked
+        let parsed = jpeg::parse(&bytes).filter(|j| (j.w, j.h) == (w, h)).map(Box::new);
         Ok(Photo::new(Stored::Jpeg(bytes, parsed), turned, w, h))
     }
 
