@@ -1,9 +1,9 @@
-use libjpeg_turbo_rs::{PixelFormat, decode::pipeline::Decoder};
+use crate::error::{Error, Res};
+use crate::frame::Planes;
 use crate::jpeg::{self, Jpeg, Plane};
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer, images as fir};
-use std::error::Error;
-
-pub type Res<T> = Result<T, Box<dyn Error + Send + Sync>>;
+use libjpeg_turbo_rs::{PixelFormat, ScalingFactor, decode::pipeline::Decoder};
+use std::path::PathBuf;
 
 pub const MAX_PIXELS: usize = 50_000_000;
 
@@ -107,7 +107,6 @@ impl Plane {
         let (mut sums, mut down) = (vec![0u32; w], vec![0u32; self.w]);
         for top in (0..self.h).step_by(k) {
             let tall = k.min(self.h - top);
-            // down first, so whole rows are added at a time
             down.fill(0);
             for y in top..top + tall {
                 down.iter_mut().zip(self.row(y)).for_each(|(d, &v)| *d += v as u32);
@@ -134,11 +133,17 @@ impl Plane {
         let scale = |own: usize, full: usize| if own == full { 1.0 } else { 0.5 };
         let (sx, sy) = (scale(self.w, full.0), scale(self.h, full.1));
         let [l, t, r, b] = area.map(|v| v as f64);
-        let from = fir::ImageRef::new(self.stride as u32, self.h as u32, &self.data[..self.stride * self.h], PixelType::U8)?;
+        let from = fir::ImageRef::new(self.stride as u32, self.h as u32, &self.data[..self.stride * self.h], PixelType::U8)
+            .map_err(|e| e.to_string())?;
         let mut data = vec![0; w * h];
-        let mut to = fir::Image::from_slice_u8(w as u32, h as u32, &mut data, PixelType::U8)?;
-        let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3)).crop(l * sx, t * sy, (r - l) * sx, (b - t) * sy);
-        Resizer::new().resize(&from, &mut to, &options)?;
+        let mut to = fir::Image::from_slice_u8(w as u32, h as u32, &mut data, PixelType::U8).map_err(|e| e.to_string())?;
+        let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3)).crop(
+            l * sx,
+            t * sy,
+            (r - l) * sx,
+            (b - t) * sy,
+        );
+        Resizer::new().resize(&from, &mut to, &options).map_err(|e| e.to_string())?;
         Ok(Plane { w, h, stride: w, data })
     }
 
@@ -167,53 +172,133 @@ impl Plane {
     }
 }
 
-/// A photo's bytes with its size as shown (after EXIF rotation).
+impl Planes {
+    pub fn upright(self, orientation: u8) -> Planes {
+        if orientation == 1 {
+            return self;
+        }
+        // turned, a half-size plane still lines up only if it is exactly half, both ways
+        let (w, h) = (self.of[0].w, self.of[0].h);
+        let turned = self.of.map(|p| {
+            let lines_up = (p.w, p.h) == (w, h) || (p.w * 2, p.h * 2) == (w, h);
+            (if lines_up { p } else { p.upsampled(w, h) }).upright(orientation)
+        });
+        Planes { of: turned, rgb: self.rgb }
+    }
+}
+
+impl Image<3> {
+    pub fn luma(&self) -> Image<1> {
+        let weigh = |p: &[u8; 3]| ((p[0] as u32 * 19595 + p[1] as u32 * 38470 + p[2] as u32 * 7471 + 32768) >> 16) as u8;
+        Image { w: self.w, h: self.h, data: self.data.as_chunks::<3>().0.iter().map(weigh).collect() }
+    }
+}
+
+/// Where a photo comes from.
+pub enum Source {
+    /// A JPEG or PNG file.
+    File(PathBuf),
+    /// Packed RGB pixels, with the EXIF orientation they still need (1 = upright).
+    Rgb { w: usize, h: usize, data: Vec<u8>, orientation: u8 },
+}
+
+enum Stored {
+    /// With its parsed form, except for the kinds only the library reads, such as progressive ones.
+    Jpeg(Vec<u8>, Option<Box<Jpeg>>),
+    Rgb(Planes),
+}
+
+/// A photo, with its size as shown (after EXIF rotation).
 pub struct Photo {
-    bytes: Vec<u8>,
-    /// None for the kinds only the library reads, such as progressive ones.
-    pub jpeg: Option<Jpeg>,
-    orientation: u8,
+    stored: Stored,
+    pub orientation: u8,
     pub w: usize,
     pub h: usize,
 }
 
+fn check_size(w: usize, h: usize) -> Res<()> {
+    match w.checked_mul(h) {
+        Some(1..=MAX_PIXELS) => Ok(()),
+        _ => Err(format!("photo is {w}x{h} pixels; allowed 1..{MAX_PIXELS} in all").into()),
+    }
+}
+
+/// The orientation tag of an EXIF block.
+fn orientation(tiff: &[u8]) -> Option<u8> {
+    let little = tiff.starts_with(b"II");
+    let number = |at: usize, len: usize| {
+        let bytes = tiff.get(at..at.checked_add(len)?)?;
+        let join = |n: usize, b: &u8| n << 8 | *b as usize;
+        Some(if little { bytes.iter().rev().fold(0, join) } else { bytes.iter().fold(0, join) })
+    };
+    let tags = number(4, 4)?;
+    let tag = (0..number(tags, 2)?).map(|i| tags + 2 + 12 * i).find(|&at| number(at, 2) == Some(0x0112))?;
+    number(tag + 8, 2)?.try_into().ok()
+}
+
 impl Photo {
-    pub fn open(path: &std::path::Path) -> Res<Photo> {
-        let bytes = std::fs::read(path)?;
-        let head = Decoder::new_header_only(&bytes, Default::default())?;
-        let (w, h) = (head.header().width as usize, head.header().height as usize);
-        if !(1..=MAX_PIXELS).contains(&(w * h)) {
-            return Err(format!("photo is {w}x{h} = {} pixels; allowed 1..{MAX_PIXELS}", w * h).into());
-        }
-        let orientation = head.exif_orientation().unwrap_or(1);
-        let (w, h) = if orientation >= 5 { (h, w) } else { (w, h) };
-        Ok(Photo { jpeg: jpeg::parse(&bytes), bytes, orientation, w, h })
-    }
-
-    pub fn upright(&self, planes: [Plane; 3]) -> [Plane; 3] {
-        if self.orientation == 1 {
-            return planes;
-        }
-        // turned, a half-size plane still lines up only if it is exactly half, both ways
-        let (w, h) = (planes[0].w, planes[0].h);
-        planes.map(|p| {
-            let lines_up = (p.w, p.h) == (w, h) || (p.w * 2, p.h * 2) == (w, h);
-            (if lines_up { p } else { p.upsampled(w, h) }).upright(self.orientation)
-        })
-    }
-
-    /// Any JPEG, at full size, by way of RGB.
-    pub fn decode_any(&self) -> Res<[Plane; 3]> {
-        let mut d = Decoder::new(&self.bytes)?;
-        d.set_output_format(PixelFormat::Rgb);
-        let im = d.decode_image()?;
-        let (w, h) = (im.width, im.height);
-        let rgb = im.into_vec();
-        let plane = |r: i32, g: i32, b: i32, add: i32| {
-            let data = rgb.as_chunks::<3>().0.iter().map(|p| ((p[0] as i32 * r + p[1] as i32 * g + p[2] as i32 * b + add) >> 16).clamp(0, 255) as u8).collect();
-            Plane { w, h, stride: w, data }
+    pub fn open(source: &Source) -> Res<Photo> {
+        let path = match source {
+            Source::File(path) => path,
+            Source::Rgb { w, h, data, orientation } => {
+                check_size(*w, *h)?;
+                if data.len() != w * h * 3 {
+                    return Err("a photo's pixels don't fit its size".into());
+                }
+                return Ok(Photo::new(Stored::Rgb(Planes::from_rgb(*w, *h, data)), *orientation, *w, *h));
+            }
         };
-        let middle = (128 << 16) + 32767;
-        Ok([plane(19595, 38470, 7471, 32768), plane(-11059, -21709, 32768, middle), plane(32768, -27439, -5329, middle)])
+        let bytes = std::fs::read(path).map_err(|e| Error::Io(path.clone(), e))?;
+        let bad = |e: &dyn std::fmt::Display| Error::Photo(format!("{}: {e}", path.display()));
+        if bytes.starts_with(b"\x89PNG") {
+            let mut d = png::Decoder::new(std::io::Cursor::new(&bytes));
+            d.set_transformations(png::Transformations::normalize_to_color8());
+            let mut png = d.read_info().map_err(|e| bad(&e))?;
+            let (w, h) = (png.info().width as usize, png.info().height as usize);
+            check_size(w, h)?;
+            let mut data = vec![0; png.output_buffer_size().ok_or_else(|| bad(&"too big"))?];
+            let frame = png.next_frame(&mut data).map_err(|e| bad(&e))?;
+            let turned = png.info().exif_metadata.as_ref().and_then(|e| orientation(e)).unwrap_or(1);
+            let planes = Planes::from_channels(w, h, frame.color_type.samples(), &data[..frame.buffer_size()]);
+            return Ok(Photo::new(Stored::Rgb(planes), turned, w, h));
+        }
+        if !bytes.starts_with(b"\xff\xd8") {
+            return Err(bad(&"not a JPEG or PNG photo"));
+        }
+        let head = Decoder::new_header_only(&bytes, Default::default()).map_err(|e| bad(&e))?;
+        let (w, h) = (head.header().width as usize, head.header().height as usize);
+        check_size(w, h)?;
+        let turned = head.exif_orientation().unwrap_or(1);
+        let parsed = jpeg::parse(&bytes).map(Box::new);
+        Ok(Photo::new(Stored::Jpeg(bytes, parsed), turned, w, h))
+    }
+
+    fn new(stored: Stored, orientation: u8, w: usize, h: usize) -> Photo {
+        let (w, h) = if (5..=8).contains(&orientation) { (h, w) } else { (w, h) };
+        Photo { stored, orientation, w, h }
+    }
+
+    pub fn jpeg(&self) -> Option<&Jpeg> {
+        match &self.stored {
+            Stored::Jpeg(_, jpeg) => jpeg.as_deref(),
+            Stored::Rgb(_) => None,
+        }
+    }
+
+    /// The pixels of a photo `jpeg()` can't give, at 1/`shrink` size if its kind allows.
+    pub fn decode(self, shrink: u32) -> Res<Planes> {
+        let bytes = match self.stored {
+            Stored::Rgb(planes) => return Ok(planes),
+            Stored::Jpeg(bytes, _) => bytes,
+        };
+        let decode = || {
+            let mut d = Decoder::new(&bytes)?;
+            d.set_output_format(PixelFormat::Rgb);
+            d.set_scale(ScalingFactor::try_new(1, shrink)?);
+            d.decode_image()
+        };
+        let im = decode().map_err(|e| Error::Photo(format!("not a readable JPEG: {e}")))?;
+        let (w, h) = (im.width, im.height);
+        Ok(Planes::from_rgb(w, h, &im.into_vec()))
     }
 }

@@ -1,29 +1,32 @@
 [project]
 name = "giffy"
-version = "0.1.2"
+version = "0.2.0"
 description = "Fast wiggle GIFs that keep the photos' full size and quality"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["Pillow>=9.4"]
+dependencies = []
+
+[project.optional-dependencies]
+pillow = ["Pillow>=9.4"]
 
 [project.scripts]
 giffy = "giffy:main"
 
 [dependency-groups]
-dev = ["pytest"]
+dev = ["pytest", "pillow>=9.4"]
 
 [build-system]
-requires = ["setuptools>=74"]
-build-backend = "setuptools.build_meta"
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
 
-[tool.setuptools.packages.find]
-where = ["src"]
+[tool.maturin]
+features = ["python"]
+module-name = "giffy._giffy"
+python-source = "python"
+strip = true
 
-[[tool.setuptools.ext-modules]]
-name = "giffy._giffy"
-sources = ["src/giffy/_giffy.c"]
-extra-compile-args = ["-O3", "-std=c11", "-Wall", "-Wextra", "-Wno-unused-parameter"]
-libraries = ["m"]
+[tool.uv]
+cache-keys = [{ file = "pyproject.toml" }, { file = "Cargo.toml" }, { file = "Cargo.lock" }, { file = "src/**/*.rs" }]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

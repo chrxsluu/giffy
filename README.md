@@ -4,7 +4,7 @@
 
 Fast, full-quality GIFs from a handful of photos, made for [shimmy](https://github.com/chrxsluu/shimmy), the four-lens wigglecam. giffy turns the lens photos into a wiggle GIF that keeps their full size. Out of the box it lines the frames up on one point and evens out the lenses' lighting. It also makes plain GIFs.
 
-Against Pillow doing the same job, giffy is 4.6–14.6× faster than plain Pillow and 1.2–3.0× faster than shimmy's tuned Pillow. It is sharper in every case, and makes the smaller file in 24 of 27 cases (see [Results](#results)).
+giffy is written in Rust. Use it from Python, from the command line, or as a Rust library. On an M2 Pro it makes a 1080 px wiggle GIF from four 5 MP photos in about BENCH1080 ms, where plain Pillow takes about BENCHPIL (see [Results](#results)).
 
 ## Modes
 
@@ -18,19 +18,25 @@ Options you pass yourself win over the mode's choices: `order=` sets the playbac
 
 ## Install
 
+Releases come with ready-made packages for Linux (x86-64 and ARM, so Raspberry Pi OS too) and Macs with Apple silicon:
+
 ```bash
-uv add "giffy @ git+https://github.com/chrxsluu/giffy@v0.1.2"     # or: pip install "giffy @ git+https://github.com/chrxsluu/giffy@v0.1.2"
+pip install --no-index --find-links https://github.com/chrxsluu/giffy/releases/expanded_assets/v0.2.0 giffy
+```
+
+Keep the `--no-index`: giffy isn't on PyPI, so a `giffy` that shows up there one day would be someone else's.
+
+On other machines, or to pin giffy in a project, install from the source. That needs [Rust](https://rustup.rs):
+
+```bash
+uv add "giffy @ git+https://github.com/chrxsluu/giffy@v0.2.0"     # or: pip install "giffy @ git+https://github.com/chrxsluu/giffy@v0.2.0"
 ```
 
 Pin a release tag, as above. Every release gets a new MAJOR.MINOR.PATCH version and a `vX.Y.Z` tag (see [CHANGELOG.md](CHANGELOG.md) for what each number means), so moving the pin to a newer tag is enough for `pip install` to pick it up. Pinning a bare commit doesn't work that way: pip keeps whatever giffy it already has with the same version number.
 
-giffy compiles one C file on install, so the machine needs a C compiler and Python headers. On Raspberry Pi OS:
+giffy needs Python 3.11+ and nothing else. It reads JPEG and PNG files itself. Install Pillow (9.4+) if you want to pass Pillow images, or files of other kinds.
 
-```bash
-sudo apt install build-essential python3-dev
-```
-
-It needs Python 3.11+ and Pillow 9.4+, and has no other dependencies.
+If you don't use Python, each release also has a standalone `giffy` program for the same machines.
 
 ## Use it
 
@@ -51,6 +57,8 @@ giffy shot.gif lens1.jpg lens2.jpg lens3.jpg lens4.jpg [--mode normal|loop|shimm
       [--lossy 4] [--forward] [--align-at X Y [FRAME]] [--no-align] [--no-even] [--delay MS]
 ```
 
+`giffy --help` lists every option. The command takes JPEG and PNG files.
+
 `make_gif(images, out, width=None, delay_ms=100, order=None, colors=256, dither=True, lossy=4, threads=None, align=<by mode>, even=None, mode="shimmy")` takes paths or PIL images and returns the output path. `encode(...)` takes the same arguments and returns the GIF as bytes.
 
 What it handles for you:
@@ -58,8 +66,8 @@ What it handles for you:
 - **Alpha** is dropped.
 - **Exact colours:** shots with 256 colours or fewer are stored exactly.
 - **Mismatched sizes:** if the photos come out different sizes, it raises `ValueError` instead of guessing.
-- **Oversized or forged photos:** a photo over `giffy.MAX_PIXELS` (50 MP) is rejected from its header, before anything is decoded, so a bad file can't use up memory.
-- **Determinism:** the same photos always give the same bytes, whatever the thread count.
+- **Oversized, forged or damaged photos:** a photo over `giffy.MAX_PIXELS` (50 MP) is rejected from its header, before anything is decoded, so a bad file can't use up memory. A file it can't read raises `OSError`.
+- **Determinism:** the same photos always give the same bytes, whatever the thread count or the machine.
 
 ### Alignment
 
@@ -85,66 +93,54 @@ again = encode_shot(paths, width=320, align=(0.3, 0.6, 2))       # re-align on a
 
 ## Results
 
-Median of 3 runs on an M2 Pro, starting from the JPEG files. These are the 1080 px times and file sizes.
-
-- **Pillow default** is the plain `frames[0].save(out, save_all=True, ...)` call.
-- **Tuned Pillow** is shimmy's earlier encoder: one shared palette, Floyd–Steinberg dithering, 4 threads.
-- **Shimmy mode for Pillow:** Pillow can't align, so in shimmy mode both Pillow versions encode giffy's aligned frames.
-
-| Shot | Mode | Pillow default | Tuned Pillow | giffy |
-|---|---|---|---|---|
-| Real skyline, 3 photos | normal | 264 ms, 1.35 MB | 86 ms, 1.12 MB | **45 ms, 0.98 MB** |
-| | loop | 336 ms, 1.79 MB | 96 ms, 1.51 MB | **46 ms, 1.30 MB** |
-| | shimmy | 335 ms, 1.81 MB | 84 ms, 1.54 MB | **51 ms, 1.31 MB** |
-| Real street, 4 photos | loop | 688 ms, 4.95 MB | 190 ms, 2.66 MB | **97 ms, 2.47 MB** |
-| Synthetic, 4 photos | loop | 759 ms, 2.59 MB | 133 ms, **1.88 MB** | **62 ms**, 2.15 MB |
-
-- **Full size:** the gap widens. Synthetic loop takes 2,265 ms with plain Pillow, 458 ms tuned and 155 ms with giffy.
-- **Quality:** giffy's perceived quality (PSNR after a 1 px blur) is the highest in every case. Plain Pillow doesn't dither, so it bands, and scores 3–5 dB lower.
-- **The one size miss:** the synthetic scene at 1080 px, where tuned Pillow's file is 11–13% smaller. Its heavy artificial noise suits Pillow's coarser palette.
-- **Alignment cost:** about 1–11 ms per shot.
-- **Slower hardware:** on a 4-core Intel N150 running Linux, the synthetic loop runs in 370 ms against tuned Pillow's 718 ms at full size.
-
-Full tables: [docs/benchmarks/modes.md](docs/benchmarks/modes.md) (all three modes, all sizes) and [docs/benchmarks/encoder.md](docs/benchmarks/encoder.md) (the first encoder comparison, five shots). The Raspberry Pi itself hasn't been measured yet.
+RESULTS
 
 ## How it works
 
-Pillow decodes the JPEGs with libjpeg-turbo, in parallel, and does the resizing (JPEG draft decode, then Lanczos). Alignment and evening run in Python on small copies (`align.py`, `even.py`), with the patch matching in C. Everything after that is one C file, `src/giffy/_giffy.c`, which releases the GIL so frames run on separate cores.
+Everything happens in Rust, on every core. Photos stay in the form the JPEG stores them in (brightness, and colour at half size) until the encoder needs a row of pixels, so whole images are hardly ever copied.
 
-1. **Line up, crop, even out** (shimmy mode).
+1. **Decode** (`jpeg.rs`). Nearly all the time in reading a JPEG goes into its Huffman codes, which have to be read one after the other. giffy starts reading at many places at once. A start in the wrong place finds its feet after a few blocks, and the pieces are joined where they agree. Unusual JPEGs, such as progressive ones, go through [libjpeg-turbo-rs](https://crates.io/crates/libjpeg-turbo-rs).
+2. **Line up, crop, even out** (shimmy mode, `align.rs`).
    - **Matching:** on a 320 px grey copy, giffy finds where the detail around the still point sits in each frame. It uses zero-mean normalised cross-correlation, so a brighter lens can't fool it.
    - **All or nothing:** every frame is aligned, or none is. One weak lens is filled in from its evenly spaced neighbours.
    - **Finish:** the shifts are refined at full resolution, the frames are cropped to their shared area, and each lens gets per-channel gains that multiply to 1.
-2. **One palette for the whole shot.** Exact colours if there are 256 or fewer. Otherwise Wu's variance split on a 5-bit histogram of about 1M sampled pixels, then one k-means pass. It fits far better than Pillow's FASTOCTREE, and is where most of the quality gain comes from.
-3. **Dither and compress in one pass.** Floyd–Steinberg at 14/16 strength (full strength mostly adds noise to flat areas) feeds the LZW encoder pixel by pixel.
-4. **Lossy LZW, with the error diffused.** When a pixel's nearest colour would end the current LZW string, it may take a colour up to `lossy` RGB units further away that continues the string. The extra error goes to its neighbours like any dither error, so areas keep their true colour. This is why the files come out smaller than Pillow's despite the finer palette.
-5. **Each unique frame is encoded once.** The back-and-forth loop writes frames 2 and 3 twice from the same bytes, under one global colour table.
+3. **One palette for the whole shot** (`core.rs`). Exact colours if there are 256 or fewer. Otherwise Wu's variance split on a 5-bit histogram of about 1M sampled pixels, then three k-means passes.
+4. **Dither and compress, many strips at a time** (`encoder.rs`). Floyd–Steinberg dithering and LZW both make each pixel wait for the one before it, which leaves a core idle most of the time. So each frame is cut into up to 32 strips, and every core works on 8 or 16 of them in step, with SIMD (NEON, or AVX2 where the chip has it). The strips join into one normal GIF image: each starts with a cleared LZW table, which GIF allows anywhere.
+5. **Lossy LZW, with the error diffused.** Each pixel may take any of the 4 nearest colours that are at most `lossy` or so further away than the nearest, if that continues the current LZW string. The extra error goes to its neighbours like any dither error, so areas keep their true colour.
+6. **Crowded palettes get a closer look** (`crowded.rs`). In dark or very smooth photos, dozens of colours would do for a pixel. There, and for enlarged photos and small palettes, giffy compares every possible continuation. That is slower but keeps the files small.
+7. **Each unique frame is encoded once.** The back-and-forth loop writes frames 2 and 3 twice from the same bytes, under one global colour table.
 
 ## Tests
 
 ```bash
-uv run pytest
+uv run pytest      # the package, through Python
+cargo test         # the parts Python can't see
 ```
 
-Every stream is decoded by three independent decoders that must agree: Pillow, ffmpeg (when installed) and a plain-Python reference (`tests/refdec.py`).
+GIFs are read by three independent decoders that must agree: Pillow, ffmpeg (when installed) and a plain-Python reference (`tests/refdec.py`).
 
 What they cover:
-- **The encoder:** sizes from 1×1 to 25 MP, every LZW code size, lossless small palettes, lossy colour fidelity, EXIF orientation, resizing, thread-count determinism, bad arguments and randomised shots.
+- **The encoder:** sizes from 1×1 to 25 MP, exact small palettes, lossy colour fidelity, no seams between strips, bad arguments and randomised shots.
+- **Reading photos:** every common kind of JPEG and PNG comes out as Pillow decodes it, all eight EXIF orientations, resizing, and 400 damaged JPEGs that must not crash it.
 - **Alignment:** generated shots with known shifts, covering foreground vs background, taps on other frames, plain spots, flat and dark shots, repeating patterns, a weak lens and taps at the frame edge.
 - **Lighting:** known lens colour differences are removed without changing the overall look.
-- **Modes:** normal plays once in order, and loop's exact output bytes are pinned for two shots (on macOS with Pillow 13.0.0).
+- **The same bytes everywhere:** four GIFs' exact bytes are pinned, for any thread count and machine. The NEON and AVX2 code must also match the portable version.
 
-GitHub Actions runs the suite on every pull request: Linux with Python 3.11 and Pillow 9.4, Linux with the newest Pillow, and macOS with Pillow 13.0.0, where the exact output bytes are checked too.
-
-The suite also passes under AddressSanitizer and UBSan (clang on macOS, gcc on Linux). Python 3.11 with Pillow 9.4 is what Raspberry Pi OS Bookworm ships.
+GitHub Actions runs all of it on every pull request, on Linux (x86-64 and ARM) and macOS.
 
 ## Layout
 
 ```text
-src/giffy/__init__.py   pipeline, modes, make_gif / encode / encode_shot, CLI
-src/giffy/align.py      finding the still point, refining shifts, the shared crop
-src/giffy/even.py       per-lens lighting gains
-src/giffy/_giffy.c      palette, dither + lossy LZW, plain LZW, patch matching
+src/pipeline.rs         options, and the steps from photos to GIF
+src/jpeg.rs             the parallel JPEG decoder
+src/image.rs, frame.rs  opening photos, resizing, rows of pixels
+src/align.rs            finding the still point, the shared crop, lighting gains
+src/core.rs             palette, exact LZW, patch matching
+src/encoder.rs, avx2.rs dither + lossy LZW, many strips at a time
+src/crowded.rs          the closer search for crowded palettes
+src/cli.rs, main.rs     the giffy command
+src/python.rs           the module behind the Python package
+python/giffy/           the Python package: make_gif, encode, encode_shot
 tests/                  pytest suite and the reference decoder
 bench/                  benchmarks (bring your own photo sets)
 docs/                   design, plans and benchmark reports
@@ -154,11 +150,11 @@ CHANGELOG.md            what changed in each version
 
 ## Releasing
 
-1. On a branch, set `version` in `pyproject.toml`, run `uv lock`, and change the tag in the install commands above.
+1. On a branch, set `version` in `pyproject.toml` and `Cargo.toml`, run `uv lock` and `cargo check`, and change the version in the install commands above.
 2. In [CHANGELOG.md](CHANGELOG.md), rename `## [Unreleased]` to `## [x.y.z] - date`, or add that section if there isn't one. It has one line per change, each starting with its type (`feat:`, `bugfix:`, `perf:`, `deps:`, `docs:`, `chore:` or `security:`). At the bottom of the file, add a link for the new version and make the `[Unreleased]` link start from it.
-3. Merge that to `main`, then on GitHub open **Actions**, pick **release** and click **Run workflow** on `main`. It runs the tests on all three setups, tags that commit `vx.y.z` and publishes the release with the changelog section as its notes. It stops before testing if the version isn't newer than the last release, the lock file or the install commands have another version, or the changelog section is missing or has a line without a type (`tools/check_release.py`).
+3. Merge that to `main`, then on GitHub open **Actions**, pick **release** and click **Run workflow** on `main`. It runs the tests, builds the packages and programs, tags that commit `vx.y.z` and publishes the release with the changelog section as its notes. It stops before testing if the version isn't newer than the last release, a lock file or the install commands have another version, or the changelog section is missing or has a line without a type (`tools/check_release.py`).
 
-Dependabot checks the Python packages and the GitHub Actions once a week and opens a pull request for updates. Merge one only when its tests pass, and note it in the changelog as a `deps:` line.
+Dependabot checks the Python packages, the Rust crates and the GitHub Actions once a week and opens a pull request for updates. Merge one only when its tests pass, and note it in the changelog as a `deps:` line.
 
 ## License
 

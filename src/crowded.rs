@@ -121,6 +121,11 @@ impl Lzw {
 
 /// `strength` is in sixteenths.
 pub fn encode(s: Strip, pal: &[[u8; 3]], lut: &[u8], min: u32, lossy: f32, strength: i32) -> Bits {
+    crate::fast!(|| encode_loop(s, pal, lut, min, lossy, strength))
+}
+
+#[inline(always)]
+fn encode_loop(s: Strip, pal: &[[u8; 3]], lut: &[u8], min: u32, lossy: f32, strength: i32) -> Bits {
     let (w, p) = (s.frame.w, &Pal::new(pal));
     let lut: &Lut = lut.try_into().unwrap();
     let (mut scratch, mut line) = (Scratch::default(), vec![0; w]);

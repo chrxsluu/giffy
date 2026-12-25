@@ -30,10 +30,64 @@ pub fn scaled_height(w: usize, h: usize, to: usize) -> usize {
     round((h * to) as f64 / w as f64).max(1) as usize
 }
 
+/// How a shot was lined up. Fractions are of the frames' width and height.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Alignment {
+    /// The middle frame, which the others are compared with.
     pub reference: usize,
+    /// The still point in the middle frame, after any move to nearby detail.
     pub point: (f64, f64),
+    /// Per frame, where the point sits minus where it sits in the middle one.
     pub shifts: Vec<(f64, f64)>,
+    /// Left, top, right and bottom in the middle frame.
+    pub crop: [f64; 4],
+    /// Width / height of the photos it was made for.
+    pub aspect: f64,
+    pub status: Status,
+    /// The worst frame's score; 0 when nothing was aligned.
+    pub confidence: f64,
+    /// Per frame, the lighting gains; empty when it wasn't evened.
+    pub gains: Vec<[f64; 3]>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Status {
+    Aligned,
+    /// The point was plain, so nearby detail was used.
+    Moved,
+    /// Nothing matched well enough: the frames are as shot.
+    None,
+}
+
+/// The point to hold still, as fractions of the middle frame or of `frame`.
+#[derive(Clone, Copy, Debug)]
+pub struct Point {
+    pub x: f64,
+    pub y: f64,
+    pub frame: Option<usize>,
+}
+
+impl Alignment {
+    fn none(n: usize, aspect: f64, at: Point) -> Alignment {
+        Alignment {
+            reference: middle(n),
+            point: (at.x, at.y),
+            shifts: vec![(0.0, 0.0); n],
+            crop: [0.0, 0.0, 1.0, 1.0],
+            aspect,
+            status: Status::None,
+            confidence: 0.0,
+            gains: vec![],
+        }
+    }
+
+    pub fn fits(&self, n: usize, aspect: f64) -> bool {
+        self.shifts.len() == n && self.reference == middle(n) && (self.aspect / aspect - 1.0).abs() <= 0.01
+    }
+}
+
+fn middle(n: usize) -> usize {
+    n.saturating_sub(1) / 2
 }
 
 impl Plane {
@@ -69,10 +123,11 @@ fn has_unique_detail(l: &Luma, (x, y): (usize, usize), p: usize, rx: usize, ry: 
     stddev >= DETAIL_STDDEV_MIN && match_centred(l, l, (x, y), p, rx, ry).second <= SELF_MATCH_SECOND_PEAK_MAX
 }
 
-fn nearest_detail(l: &Luma, cx: f64, cy: f64, p: usize, rx: usize, ry: usize) -> Option<(usize, usize)> {
+/// Also whether it had to move away from the point asked for.
+fn nearest_detail(l: &Luma, cx: f64, cy: f64, p: usize, rx: usize, ry: usize) -> Option<((usize, usize), bool)> {
     let at = corner_near(l, cx, cy, p);
     if has_unique_detail(l, at, p, rx, ry) {
-        return Some(at);
+        return Some((at, false));
     }
     let half = p as f64 / 2.0;
     let mut k = 1.0;
@@ -83,7 +138,7 @@ fn nearest_detail(l: &Luma, cx: f64, cy: f64, p: usize, rx: usize, ry: usize) ->
             let a = 2.0 * PI * j as f64 / m as f64;
             let at = corner_near(l, cx + r * a.sin(), cy - r * a.cos(), p);
             if has_unique_detail(l, at, p, rx, ry) {
-                return Some(at);
+                return Some((at, true));
             }
         }
         k += 1.0;
@@ -93,47 +148,72 @@ fn nearest_detail(l: &Luma, cx: f64, cy: f64, p: usize, rx: usize, ry: usize) ->
 
 fn from_evenly_spaced_neighbours(shifts: &[Option<(i64, i64)>], lens: usize, reference: usize) -> Option<(i64, i64)> {
     let step = |i: usize| i as f64 - reference as f64;
-    let seen: Vec<_> = shifts.iter().enumerate().filter(|(i, _)| *i != reference).filter_map(|(i, s)| Some((step(i), (*s)?))).collect();
+    let seen: Vec<_> =
+        shifts.iter().enumerate().filter(|(i, _)| *i != reference).filter_map(|(i, s)| Some((step(i), (*s)?))).collect();
     let fit = |axis: fn((i64, i64)) -> i64| {
-        let per_step = seen.iter().map(|&(st, s)| axis(s) as f64 * st).sum::<f64>() / seen.iter().map(|(st, _)| st * st).sum::<f64>();
+        let per_step =
+            seen.iter().map(|&(st, s)| axis(s) as f64 * st).sum::<f64>() / seen.iter().map(|(st, _)| st * st).sum::<f64>();
         let off = seen.iter().any(|&(st, s)| (axis(s) as f64 - per_step * st).abs() > (0.25 * per_step.abs()).max(2.0));
         (!off).then(|| round(per_step * step(lens)))
     };
     Some((fit(|s| s.0)?, fit(|s| s.1)?))
 }
 
-/// Lines the frames up on the centre; None when nothing matches well enough.
-pub fn find(lum: &[&Luma]) -> Option<Alignment> {
+/// Where the point sits in every frame, from their small copies. `aspect` is the photos' own.
+pub fn find(lum: &[&Luma], at: Point, aspect: f64) -> Alignment {
+    try_find(lum, at, aspect).unwrap_or_else(|| Alignment::none(lum.len(), aspect, at))
+}
+
+fn is_reliable(m: &Match) -> bool {
+    m.best >= MATCH_SCORE_MIN && m.best - m.second >= MATCH_LEAD_MIN && !m.edge
+}
+
+fn try_find(lum: &[&Luma], at: Point, aspect: f64) -> Option<Alignment> {
     let n = lum.len();
-    let reference = n.checked_sub(1)? / 2;
-    let (aw, ah) = (lum[0].w, lum[0].h);
+    let reference = middle(n);
     let p = round(PATCH_SIDE_FRAC * ANALYSIS_WIDTH as f64) as usize;
-    if n < 2 || aw.min(ah) < 2 * p {
-        return None;
-    }
-    let ry = round(SEARCH_Y_FRAC * ah as f64).max(1) as usize;
-    let rx = |steps: usize| round(SEARCH_X_FRAC_PER_LENS * aw as f64 * steps as f64).max(1) as usize;
-    let at = nearest_detail(lum[reference], 0.5 * aw as f64, 0.5 * ah as f64, p, rx(1), ry)?;
-    let mut shifts = vec![None; n];
-    shifts[reference] = Some((0, 0));
-    shifts.par_iter_mut().enumerate().filter(|(i, _)| *i != reference).for_each(|(i, shift)| {
-        let m = match_centred(lum[reference], lum[i], at, p, rx(i.abs_diff(reference)), ry);
-        if m.best >= MATCH_SCORE_MIN && m.best - m.second >= MATCH_LEAD_MIN && !m.edge {
-            *shift = Some((m.dx, m.dy));
+    let (aw, ah) = lum.first().map(|l| (l.w, l.h)).filter(|&(w, h)| n > 1 && w.min(h) >= 2 * p)?;
+    let (fw, fh) = (aw as f64, ah as f64);
+    let ry = round(SEARCH_Y_FRAC * fh).max(1) as usize;
+    let rx = |steps: usize| round(SEARCH_X_FRAC_PER_LENS * fw * steps as f64).max(1) as usize;
+    let source = at.frame.unwrap_or(reference);
+    let half = p as f64 / 2.0;
+    let (mut spot, moved) = nearest_detail(lum[source], at.x * fw, at.y * fh, p, rx(1), ry)?;
+    if source != reference {
+        let m = match_centred(lum[source], lum[reference], spot, p, rx(source.abs_diff(reference)), ry);
+        if !is_reliable(&m) {
+            return None;
         }
-    });
+        spot = corner_near(lum[reference], (spot.0 as i64 + m.dx) as f64 + half, (spot.1 as i64 + m.dy) as f64 + half, p);
+    }
+    let found: Vec<Option<Match>> = (0..n)
+        .into_par_iter()
+        .map(|i| {
+            (i != reference)
+                .then(|| match_centred(lum[reference], lum[i], spot, p, rx(i.abs_diff(reference)), ry))
+                .filter(is_reliable)
+        })
+        .collect();
+    let confidence = found.iter().flatten().map(|m| m.best).reduce(f64::min)?;
+    let mut shifts: Vec<Option<(i64, i64)>> = found.iter().map(|m| m.as_ref().map(|m| (m.dx, m.dy))).collect();
+    shifts[reference] = Some((0, 0));
     let bad: Vec<usize> = (0..n).filter(|&i| shifts[i].is_none()).collect();
     match bad[..] {
         [] => {}
         [i] if n >= 3 => shifts[i] = Some(from_evenly_spaced_neighbours(&shifts, i, reference)?),
         _ => return None,
     }
-    let half = p as f64 / 2.0;
-    let (fw, fh) = (aw as f64, ah as f64);
+    let shifts: Vec<(i64, i64)> = shifts.into_iter().flatten().collect();
+    let [l, t, r, b] = crop_boxes(aw, ah, &shifts)?[reference].map(|v| v as f64);
     Some(Alignment {
         reference,
-        point: ((at.0 as f64 + half) / fw, (at.1 as f64 + half) / fh),
-        shifts: shifts.into_iter().flatten().map(|(dx, dy)| (dx as f64 / fw, dy as f64 / fh)).collect(),
+        point: ((spot.0 as f64 + half) / fw, (spot.1 as f64 + half) / fh),
+        shifts: shifts.into_iter().map(|(dx, dy)| (dx as f64 / fw, dy as f64 / fh)).collect(),
+        crop: [l / fw, t / fh, r / fw, b / fh],
+        aspect,
+        status: if moved { Status::Moved } else { Status::Aligned },
+        confidence,
+        gains: vec![],
     })
 }
 
@@ -178,7 +258,7 @@ pub fn refine(frames: &[&Plane], al: &Alignment) -> Vec<(i64, i64)> {
     let r = w.div_ceil(aw) as i64 + 1;
     let steps = if k > 1 { vec![(k, r.unsigned_abs().div_ceil(k as u64) as i64 + 1), (1, k + 1)] } else { vec![(1, r)] };
     let fine = |i: usize| {
-        if i == al.reference {
+        if i == al.reference || al.status == Status::None {
             return (0, 0);
         }
         let mut d = (round(al.shifts[i].0 * w as f64), round(al.shifts[i].1 * h as f64));

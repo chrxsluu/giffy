@@ -1,0 +1,48 @@
+name: build
+
+# The wheels and programs a release offers. Also runs when a pull request changes how they're built.
+on:
+  workflow_call:
+  pull_request:
+    paths: [.github/workflows/build.yml, Cargo.toml, Cargo.lock, pyproject.toml]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          # glibc 2.17: runs on any Linux since 2014, Raspberry Pi OS included
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, glibc: .2.17 }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, glibc: .2.17 }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} && rustup default stable
+      - run: pip install "maturin[zig]>=1.9,<2" cargo-zigbuild
+      - run: maturin build --locked --release --out files --target ${{ matrix.target }} ${{ matrix.glibc && '--zig' }}
+      - run: cargo ${{ matrix.glibc && 'zigbuild' || 'build' }} --locked --release --target ${{ matrix.target }}${{ matrix.glibc }}
+      - run: tar czf files/giffy-${{ matrix.target }}.tar.gz -C target/${{ matrix.target }}/release giffy
+      - name: Both work once installed
+        run: |
+          python -m venv fresh
+          fresh/bin/pip install --no-index --find-links files giffy
+          fresh/bin/pip install pillow
+          fresh/bin/python -c "from PIL import Image; [Image.effect_noise((640, 480), 60).convert('RGB').save(f'{i}.jpg') for i in range(4)]"
+          fresh/bin/giffy a.gif 0.jpg 1.jpg 2.jpg 3.jpg
+          target/${{ matrix.target }}/release/giffy b.gif 0.jpg 1.jpg 2.jpg 3.jpg
+          cmp a.gif b.gif
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: files/*
+          if-no-files-found: error

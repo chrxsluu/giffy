@@ -2,20 +2,23 @@
 //! is only kept busy by working on `L` strips side by side.
 use crate::core::Bits;
 use crate::frame::{Frame, Scratch};
+#[cfg(target_arch = "aarch64")]
 use std::hint::select_unpredictable as sel;
 
-const G: usize = 2;
+/// Groups of 8 strips per core. 16 strips keep a core busier, but their tables need a big cache: on
+/// an M2 that's a gain, on an Intel N150 it's a loss.
+pub const G: usize = if cfg!(target_vendor = "apple") { 2 } else { 1 };
 pub const L: usize = 8 * G;
-const H: u32 = 15;
-const MAX: u32 = 4096;
+pub const H: u32 = 14;
+pub const MAX: u32 = 4096;
 /// Matches no key: 4095 is made and cleared at once, so it never starts a string.
-const EMPTY: u32 = u32::MAX;
+pub const EMPTY: u32 = u32::MAX;
 /// Rows dithered above a strip and thrown away, so its first row gets the error it would have got.
 pub const RUN_IN: usize = 4;
-type V = [i16; 8];
-/// key (code of the string so far, next colour) << 12 | code of the longer string. An entry that
-/// lands on another's slot replaces it: that costs a little size, never correctness.
-type Table = [u32; 1 << H];
+pub type V = [i16; 8];
+/// key (code of the string so far, next colour) << 12 | code of the longer string. A string whose
+/// slot is taken isn't kept: that costs a little size, never correctness. The oldest are the most used.
+pub type Table = [u32; 1 << H];
 /// Per 6-6-6 colour cell, 4 palette indexes as bytes.
 pub type Choices = [u32; 1 << 18];
 /// The colour choices are built in this many independent slices.
@@ -24,6 +27,11 @@ pub const SLICES: usize = 64;
 /// One slice of the choices per colour cell: up to 4 palette indexes at most `lossy` further
 /// away than the nearest, which comes first and fills up unused places.
 pub fn choices(pal: &[[u8; 3]], lossy: f32, slice: usize) -> Vec<u32> {
+    crate::fast!(|| choices_loop(pal, lossy, slice))
+}
+
+#[inline(always)]
+fn choices_loop(pal: &[[u8; 3]], lossy: f32, slice: usize) -> Vec<u32> {
     let centre = |i: usize| i as i32 * 4 + 2;
     let channel: [[i32; 256]; 3] = std::array::from_fn(|c| std::array::from_fn(|i| pal.get(i).map_or(1 << 12, |p| p[c] as i32)));
     // squared distance from each colour to the nearest and farthest of the cells lo..=hi
@@ -46,9 +54,11 @@ pub fn choices(pal: &[[u8; 3]], lossy: f32, slice: usize) -> Vec<u32> {
             // distance << 8 | index, nearest first
             let mut best = [[u32::MAX; 16]; 4];
             for i in (0..pal.len()).filter(|&i| near[i] <= limit) {
-                let to = |c: usize, i4: usize| -> [i32; 4] { std::array::from_fn(|s| (centre(i4 * 4 + s) - channel[c][i]).pow(2)) };
+                let to =
+                    |c: usize, i4: usize| -> [i32; 4] { std::array::from_fn(|s| (centre(i4 * 4 + s) - channel[c][i]).pow(2)) };
                 let (g, b) = (to(1, g4), to(2, b4));
-                let mut x: [u32; 16] = std::array::from_fn(|cell| ((near_r[i] + g[cell >> 2] + b[cell & 3]) as u32) << 8 | i as u32);
+                let mut x: [u32; 16] =
+                    std::array::from_fn(|cell| ((near_r[i] + g[cell >> 2] + b[cell & 3]) as u32) << 8 | i as u32);
                 for best in &mut best {
                     for (b, x) in best.iter_mut().zip(&mut x) {
                         (*b, *x) = ((*b).min(*x), (*b).max(*x));
@@ -67,12 +77,19 @@ pub fn choices(pal: &[[u8; 3]], lossy: f32, slice: usize) -> Vec<u32> {
 
 /// Similar colours side by side: halved along the widest channel until 16 or fewer are left.
 pub fn by_likeness(pal: &mut [[u8; 3]]) {
-    if pal.len() <= 1 { return; }
-    let spread = |c: usize| { let v = pal.iter().map(|p| p[c]); v.clone().max().unwrap() - v.min().unwrap() };
+    if pal.len() <= 1 {
+        return;
+    }
+    let spread = |c: usize| {
+        let v = pal.iter().map(|p| p[c]);
+        v.clone().max().unwrap() - v.min().unwrap()
+    };
     let widest = (0..3).max_by_key(|&c| spread(c)).unwrap();
     pal.sort_unstable_by_key(|p| (p[widest], *p));
     let half = (pal.len() / 2).next_multiple_of(16).min(pal.len());
-    if half == pal.len() { return; }
+    if half == pal.len() {
+        return;
+    }
     let (a, b) = pal.split_at_mut(half);
     by_likeness(a);
     by_likeness(b);
@@ -85,12 +102,12 @@ pub struct Strip<'a> {
     pub bottom: usize,
 }
 
-struct Lanes {
-    tables: Vec<Table>,
-    codes: [Vec<u16>; L],
-    count: [usize; L],
-    prefix: [u32; L],
-    next: [u32; L],
+pub struct Lanes {
+    pub tables: Vec<Table>,
+    pub codes: [Vec<u16>; L],
+    pub count: [usize; L],
+    pub prefix: [u32; L],
+    pub next: [u32; L],
 }
 
 /// `strips` holds at most `L`, all of one width. `strength` is in sixteenths and even.
@@ -131,25 +148,42 @@ pub fn encode(strips: &[Strip], pal: &[[u8; 3]], choices: &Choices, min: u32, st
         }
         row(&lines, &mut err, choices, &colour, &mut z, clear, strength / 2);
     }
-    strips.iter().enumerate().map(|(l, s)| {
-        z.codes[l][z.count[l]] = z.prefix[l] as u16;
-        pack(&z.codes[l][1..=z.count[l]], min, s.top == 0, s.bottom == s.frame.h)
-    }).collect()
+    strips
+        .iter()
+        .enumerate()
+        .map(|(l, s)| {
+            z.codes[l][z.count[l]] = z.prefix[l] as u16;
+            pack(&z.codes[l][1..=z.count[l]], min, s.top == 0, s.bottom == s.frame.h)
+        })
+        .collect()
 }
 
-#[cfg(target_arch = "aarch64")]
-fn row(lines: &[Vec<u32>], err: &mut [[[V; G]; 3]], choices: &Choices, colour: &[u32; 256], z: &mut Lanes, clear: u32, half: i16) {
+fn row(
+    lines: &[Vec<u32>],
+    err: &mut [[[V; G]; 3]],
+    choices: &Choices,
+    colour: &[u32; 256],
+    z: &mut Lanes,
+    clear: u32,
+    half: i16,
+) {
     let w = err.len() - 2;
     assert!(lines.len() == L && lines.iter().all(|l| l.len() == w) && z.tables.len() == L);
     assert!((0..L).all(|l| z.count[l] + w <= z.codes[l].len()));
-    let rows = std::array::from_fn(|l| lines[l].as_ptr());
-    let tables = z.tables.as_mut_slice().try_into().unwrap();
-    // every pointer below stays inside these: x < w, and each lane writes at most one code per pixel
-    unsafe { neon_row(&rows, w, err, choices, colour, tables, &mut z.codes, &mut z.count, &mut z.prefix, &mut z.next, clear, half) };
-}
-
-#[cfg(not(target_arch = "aarch64"))]
-fn row(lines: &[Vec<u32>], err: &mut [[[V; G]; 3]], choices: &Choices, colour: &[u32; 256], z: &mut Lanes, clear: u32, half: i16) {
+    // every pointer in these stays inside: x < w, and each lane writes at most one code per pixel
+    #[cfg(target_arch = "aarch64")]
+    {
+        let rows = std::array::from_fn(|l| lines[l].as_ptr());
+        let tables = z.tables.as_mut_slice().try_into().unwrap();
+        unsafe {
+            neon_row(&rows, w, err, choices, colour, tables, &mut z.codes, &mut z.count, &mut z.prefix, &mut z.next, clear, half)
+        };
+    }
+    #[cfg(target_arch = "x86_64")]
+    if crate::avx2::is_here() {
+        return unsafe { crate::avx2::row(lines, err, choices, colour, z, clear, half) };
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     portable_row(lines, err, choices, colour, z, clear, half);
 }
 
@@ -159,7 +193,15 @@ fn slot(key: u32) -> usize {
 }
 
 #[cfg(any(test, not(target_arch = "aarch64")))]
-fn portable_row(lines: &[Vec<u32>], err: &mut [[[V; G]; 3]], choices: &Choices, colour: &[u32; 256], z: &mut Lanes, clear: u32, half: i16) {
+fn portable_row(
+    lines: &[Vec<u32>],
+    err: &mut [[[V; G]; 3]],
+    choices: &Choices,
+    colour: &[u32; 256],
+    z: &mut Lanes,
+    clear: u32,
+    half: i16,
+) {
     let w = err.len() - 2;
     let lines: [&[u32]; L] = std::array::from_fn(|l| &lines[l][..w]);
     let [mut right, mut left, mut below] = [[[[0i16; 8]; 3]; G]; 3];
@@ -186,7 +228,9 @@ fn portable_row(lines: &[Vec<u32>], err: &mut [[[V; G]; 3]], choices: &Choices, 
                 let (code, index) = match hit {
                     Some((key, e)) => (e & 4095, key & 255),
                     None => {
-                        table[first] = nearest << 12 | z.next[l];
+                        if table[first] == EMPTY {
+                            table[first] = nearest << 12 | z.next[l];
+                        }
                         z.count[l] += 1;
                         z.next[l] += 1;
                         (nearest & 255, nearest & 255)
@@ -231,7 +275,9 @@ fn pack(codes: &[u16], min: u32, first: bool, last: bool) -> Bits {
         acc >>= n & !7;
         n &= 7;
     };
-    if first { put(clear, min + 1); }
+    if first {
+        put(clear, min + 1);
+    }
     let per_table = 4096 - (clear as usize + 2);
     let mut end = min + 1;
     for table in codes.chunks(per_table) {
@@ -240,13 +286,20 @@ fn pack(codes: &[u16], min: u32, first: bool, last: bool) -> Bits {
             // the code that makes entry 1 << size is the last one this short
             let fits = if size < 12 { (1 << size) + 1 - next } else { usize::MAX };
             let (now, later) = rest.split_at(fits.min(rest.len()));
-            for &c in now { put(c as u64, size); }
+            for &c in now {
+                put(c as u64, size);
+            }
             next += now.len();
-            if next > 1 << size && size < 12 { size += 1; }
+            if next > 1 << size && size < 12 {
+                size += 1;
+            }
             rest = later;
         }
         end = size;
-        if table.len() == per_table { put(clear, 12); end = min + 1; }
+        if table.len() == per_table {
+            put(clear, 12);
+            end = min + 1;
+        }
     }
     // the string still open at the end was written as a code but made no entry, and the decoder is one behind
     put(clear + last as u64, end);
@@ -257,8 +310,20 @@ fn pack(codes: &[u16], min: u32, first: bool, last: bool) -> Bits {
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 #[cfg(target_arch = "aarch64")]
-unsafe fn neon_row(row: &[*const u32; L], w: usize, err: &mut [[[V; G]; 3]], lut: &Choices, colour: &[u32; 256], tabs: &mut [Table; L],
-    codes: &mut [Vec<u16>; L], count: &mut [usize; L], prefix: &mut [u32; L], next: &mut [u32; L], clear: u32, half: i16) {
+unsafe fn neon_row(
+    row: &[*const u32; L],
+    w: usize,
+    err: &mut [[[V; G]; 3]],
+    lut: &Choices,
+    colour: &[u32; 256],
+    tabs: &mut [Table; L],
+    codes: &mut [Vec<u16>; L],
+    count: &mut [usize; L],
+    prefix: &mut [u32; L],
+    next: &mut [u32; L],
+    clear: u32,
+    half: i16,
+) {
     use std::arch::aarch64::*;
     unsafe {
         let mut at: [*mut u16; L] = std::array::from_fn(|l| codes[l].as_mut_ptr().add(count[l]));
@@ -271,74 +336,89 @@ unsafe fn neon_row(row: &[*const u32; L], w: usize, err: &mut [[[V; G]; 3]], lut
             let (rb, g) = (vreinterpretq_u16_u8(vuzp1q_u8(a, b)), vreinterpretq_u16_u8(vuzp2q_u8(a, b)));
             [vandq_u16(rb, low), vandq_u16(g, low), vshrq_n_u16::<8>(rb)].map(|v| vreinterpretq_s16_u16(v))
         };
-        macro_rules! gather { ($g:expr, $f:expr) => {{
-            let f = $f;
-            let g = 8 * $g;
-            let mut a = vld1q_dup_u32(f(g)); a = vld1q_lane_u32::<1>(f(g + 1), a); a = vld1q_lane_u32::<2>(f(g + 2), a); a = vld1q_lane_u32::<3>(f(g + 3), a);
-            let mut b = vld1q_dup_u32(f(g + 4)); b = vld1q_lane_u32::<1>(f(g + 5), b); b = vld1q_lane_u32::<2>(f(g + 6), b); b = vld1q_lane_u32::<3>(f(g + 7), b);
-            split(a, b)
-        }} }
+        macro_rules! gather {
+            ($g:expr, $f:expr) => {{
+                let f = $f;
+                let g = 8 * $g;
+                let mut a = vld1q_dup_u32(f(g));
+                a = vld1q_lane_u32::<1>(f(g + 1), a);
+                a = vld1q_lane_u32::<2>(f(g + 2), a);
+                a = vld1q_lane_u32::<3>(f(g + 3), a);
+                let mut b = vld1q_dup_u32(f(g + 4));
+                b = vld1q_lane_u32::<1>(f(g + 5), b);
+                b = vld1q_lane_u32::<2>(f(g + 6), b);
+                b = vld1q_lane_u32::<3>(f(g + 7), b);
+                split(a, b)
+            }};
+        }
         let zero = vdupq_n_s16(0);
         let [mut right, mut left, mut below] = [[[zero; 3]; G]; 3];
         let e = err.as_mut_ptr().cast::<i16>();
         let hash = vdupq_n_u32(2654435761);
         let places = vshlq_n_u32::<12>(vld1q_u32([0u32, 1, 2, 3].as_ptr()));
-        for x in 0..w { for g in 0..G {
-            let px = gather!(g, |l: usize| row[l].add(x));
-            let v: [int16x8_t; 3] = std::array::from_fn(|c| {
-                let a = vaddq_s16(vld1q_s16(e.add((x + 1) * 3 * L + c * L + 8 * g)), right[g][c]);
-                vreinterpretq_s16_u16(vmovl_u8(vqmovun_s16(vrsraq_n_s16::<7>(px[c], vmulq_n_s16(a, half)))))
-            });
-            let u = v.map(|v| vreinterpretq_u16_s16(v));
-            // 18 bits don't fit a 16-bit lane: the low 12, then red's 6
-            let gb = vorrq_u16(vshlq_n_u16::<4>(vbicq_u16(u[1], vdupq_n_u16(3))), vshrq_n_u16::<2>(u[2]));
-            let r = vshrq_n_u16::<2>(u[0]);
-            let mut cells = [0u32; 8];
-            vst1q_u32(cells.as_mut_ptr(), vorrq_u32(vmovl_u16(vget_low_u16(gb)), vshll_n_u16::<12>(vget_low_u16(r))));
-            vst1q_u32(cells.as_mut_ptr().add(4), vorrq_u32(vmovl_high_u16(gb), vshll_high_n_u16::<12>(r)));
-            let mut got = [std::ptr::null::<u32>(); 8];
-            for i in 0..8 {
-                let l = 8 * g + i;
-                let near = *lut.get_unchecked(cells[i] as usize);
-                let t = tab[l];
-                let cand = vmovl_u16(vget_low_u16(vmovl_u8(vcreate_u8(near as u64))));
-                let key = vorrq_u32(cand, vdupq_n_u32(prefix[l] << 8));
-                let line = vshrq_n_u32::<{ 32 - H as i32 }>(vmulq_u32(vshrq_n_u32::<4>(key), hash));
-                let h = vreinterpretq_u64_u32(vbslq_u32(vdupq_n_u32(15), key, line));
-                let (h0, h1) = (vgetq_lane_u64::<0>(h), vgetq_lane_u64::<1>(h));
-                let slots = [h0 as u32 as usize, (h0 >> 32) as usize, h1 as u32 as usize, (h1 >> 32) as usize].map(|s| t.add(s));
-                let old = *slots[0];
-                let mut e4 = vld1q_dup_u32(slots[0]);
-                e4 = vld1q_lane_u32::<1>(slots[1], e4);
-                e4 = vld1q_lane_u32::<2>(slots[2], e4);
-                e4 = vld1q_lane_u32::<3>(slots[3], e4);
-                let same = vceqq_u32(vshrq_n_u32::<12>(e4), key);
-                // place among the choices << 12 | code of the longer string; all ones when it isn't there
-                let best = vminvq_u32(vornq_u32(vorrq_u32(places, vandq_u32(e4, vdupq_n_u32(4095))), same));
-                let hit = best != u32::MAX;
-                let sym = near >> (8 * (best >> 12 & 3)) & 255;
-                let n = at[l].offset_from(base[l]) as u32;
-                let k0 = near & 255;
-                *slots[0] = sel(hit, old, (prefix[l] << 8 | k0) << 12 | n);
-                *at[l] = prefix[l] as u16;
-                at[l] = at[l].add(!hit as usize);
-                prefix[l] = sel(hit, best & 4095, k0);
-                got[i] = colour.as_ptr().add(sel(hit, sym, k0) as usize);
-                if n + !hit as u32 == MAX {
-                    base[l] = at[l].wrapping_sub(clear as usize + 2);
-                    (*t.cast::<Table>()).fill(EMPTY);
+        for x in 0..w {
+            for g in 0..G {
+                let px = gather!(g, |l: usize| row[l].add(x));
+                let v: [int16x8_t; 3] = std::array::from_fn(|c| {
+                    let a = vaddq_s16(vld1q_s16(e.add((x + 1) * 3 * L + c * L + 8 * g)), right[g][c]);
+                    vreinterpretq_s16_u16(vmovl_u8(vqmovun_s16(vrsraq_n_s16::<7>(px[c], vmulq_n_s16(a, half)))))
+                });
+                let u = v.map(|v| vreinterpretq_u16_s16(v));
+                // 18 bits don't fit a 16-bit lane: the low 12, then red's 6
+                let gb = vorrq_u16(vshlq_n_u16::<4>(vbicq_u16(u[1], vdupq_n_u16(3))), vshrq_n_u16::<2>(u[2]));
+                let r = vshrq_n_u16::<2>(u[0]);
+                let mut cells = [0u32; 8];
+                vst1q_u32(cells.as_mut_ptr(), vorrq_u32(vmovl_u16(vget_low_u16(gb)), vshll_n_u16::<12>(vget_low_u16(r))));
+                vst1q_u32(cells.as_mut_ptr().add(4), vorrq_u32(vmovl_high_u16(gb), vshll_high_n_u16::<12>(r)));
+                let mut got = [std::ptr::null::<u32>(); 8];
+                for i in 0..8 {
+                    let l = 8 * g + i;
+                    let near = *lut.get_unchecked(cells[i] as usize);
+                    let t = tab[l];
+                    let cand = vmovl_u16(vget_low_u16(vmovl_u8(vcreate_u8(near as u64))));
+                    let key = vorrq_u32(cand, vdupq_n_u32(prefix[l] << 8));
+                    let line = vshrq_n_u32::<{ 32 - H as i32 }>(vmulq_u32(vshrq_n_u32::<4>(key), hash));
+                    let h = vreinterpretq_u64_u32(vbslq_u32(vdupq_n_u32(15), key, line));
+                    let (h0, h1) = (vgetq_lane_u64::<0>(h), vgetq_lane_u64::<1>(h));
+                    let slots =
+                        [h0 as u32 as usize, (h0 >> 32) as usize, h1 as u32 as usize, (h1 >> 32) as usize].map(|s| t.add(s));
+                    let old = *slots[0];
+                    let mut e4 = vld1q_dup_u32(slots[0]);
+                    e4 = vld1q_lane_u32::<1>(slots[1], e4);
+                    e4 = vld1q_lane_u32::<2>(slots[2], e4);
+                    e4 = vld1q_lane_u32::<3>(slots[3], e4);
+                    let same = vceqq_u32(vshrq_n_u32::<12>(e4), key);
+                    // place among the choices << 12 | code of the longer string; all ones when it isn't there
+                    let best = vminvq_u32(vornq_u32(vorrq_u32(places, vandq_u32(e4, vdupq_n_u32(4095))), same));
+                    let hit = best != u32::MAX;
+                    let sym = near >> (8 * (best >> 12 & 3)) & 255;
+                    let n = at[l].offset_from(base[l]) as u32;
+                    let k0 = near & 255;
+                    *slots[0] = sel(hit | (old != EMPTY), old, (prefix[l] << 8 | k0) << 12 | n);
+                    *at[l] = prefix[l] as u16;
+                    at[l] = at[l].add(!hit as usize);
+                    prefix[l] = sel(hit, best & 4095, k0);
+                    got[i] = colour.as_ptr().add(sel(hit, sym, k0) as usize);
+                    if n + !hit as u32 == MAX {
+                        base[l] = at[l].wrapping_sub(clear as usize + 2);
+                        (*t.cast::<Table>()).fill(EMPTY);
+                    }
+                }
+                let p = gather!(0, |l: usize| got[l]);
+                for c in 0..3 {
+                    let d = vsubq_s16(v[c], p[c]);
+                    right[g][c] = vsubq_s16(vshlq_n_s16::<3>(d), d);
+                    vst1q_s16(e.add(x * 3 * L + c * L + 8 * g), vmlaq_n_s16(left[g][c], d, 3));
+                    left[g][c] = vmlaq_n_s16(below[g][c], d, 5);
+                    below[g][c] = d;
                 }
             }
-            let p = gather!(0, |l: usize| got[l]);
-            for c in 0..3 {
-                let d = vsubq_s16(v[c], p[c]);
-                right[g][c] = vsubq_s16(vshlq_n_s16::<3>(d), d);
-                vst1q_s16(e.add(x * 3 * L + c * L + 8 * g), vmlaq_n_s16(left[g][c], d, 3));
-                left[g][c] = vmlaq_n_s16(below[g][c], d, 5);
-                below[g][c] = d;
+        }
+        for (g, left) in left.iter().enumerate() {
+            for (c, left) in left.iter().enumerate() {
+                vst1q_s16(e.add(w * 3 * L + c * L + 8 * g), *left);
             }
-        } }
-        for g in 0..G { for c in 0..3 { vst1q_s16(e.add(w * 3 * L + c * L + 8 * g), left[g][c]); } }
+        }
         for l in 0..L {
             count[l] = at[l].offset_from(codes[l].as_ptr()) as usize;
             next[l] = at[l].offset_from(base[l]) as u32;
@@ -351,8 +431,8 @@ mod tests {
     use super::*;
 
     #[test]
-    #[cfg(target_arch = "aarch64")]
-    fn portable_and_neon_rows_agree() {
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    fn portable_and_simd_rows_agree() {
         let mut seed = 1u32;
         let mut random = || {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);

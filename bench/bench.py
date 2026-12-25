@@ -1,16 +1,16 @@
-"""giffy vs tuned Pillow (shimmy's current winner) on 4-lens shots.
+"""giffy against Pillow doing the same job.
 
-    uv run python bench/bench.py [PHOTO_DIR ...]
+    uv run python bench/bench.py [PHOTO_DIR ...] [--threads N]
 
-Each PHOTO_DIR holds one shot's lens photos (sorted by name). Without any, a
-synthetic 4x 2592x1944 parallax scene is made in bench/out/. Reports median time,
-file size, PSNR and blurred PSNR (sigma 1: roughly what the eye sees through
-dither noise) against the photos at the GIF's size.
+Each PHOTO_DIR holds one shot's photos (sorted by name). Without any, a synthetic
+4x 2592x1944 parallax scene is made in bench/out/. Prints a Markdown table: median
+time from files to GIF, file size, PSNR and blurred PSNR (sigma 1: roughly what the
+eye sees through dither noise) against the photos at the GIF's size.
 """
+import argparse
 import math
 import random
 import statistics
-import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -28,7 +28,6 @@ def synthetic():
     paths = [OUT / f"lens{i + 1}.jpg" for i in range(4)]
     if all(p.exists() for p in paths):
         return paths
-    OUT.mkdir(exist_ok=True)
     W, H, SHIFT = 2592, 1944, 24  # OV5640 full size
     rnd = random.Random(7)
     big = Image.new("RGB", (W + SHIFT * 4, H))
@@ -49,74 +48,73 @@ def synthetic():
     return paths
 
 
-def tuned_pillow(paths, out, width=None, threads=4):
-    def load(p):
-        im = Image.open(p)
-        if width:
-            h = round(im.height * width / im.width)
-            im.draft("RGB", (width, h))
-            return im.convert("RGB").resize((width, h), Image.Resampling.LANCZOS)
-        return im.convert("RGB")
+def load(path, width):
+    im = Image.open(path)
+    if width:
+        im.draft("RGB", (width, width))
+    im = ImageOps.exif_transpose(im).convert("RGB")
+    return im.resize((width, round(im.height * width / im.width)), Image.Resampling.LANCZOS) if width else im
 
+
+def save(frames, out):
+    seq = [frames[i] for i in giffy.wiggle_order(len(frames))]
+    seq[0].save(out, save_all=True, append_images=seq[1:], duration=100, loop=0)
+
+
+def plain_pillow(paths, out, width, threads):
+    save([load(p, width) for p in paths], out)
+
+
+def tuned_pillow(paths, out, width, threads):
     with ThreadPoolExecutor(threads) as ex:
-        frames = list(ex.map(load, paths))
+        frames = list(ex.map(lambda p: load(p, width), paths))
         w, h = frames[0].size
         mos = Image.new("RGB", (256 * len(frames), round(h * 256 / w)))
         for i, f in enumerate(frames):
             mos.paste(f.resize((256, mos.height), Image.Resampling.BILINEAR), (i * 256, 0))
         pal = mos.quantize(256, method=Image.Quantize.FASTOCTREE)
-        q = list(ex.map(lambda f: f.quantize(palette=pal, dither=Image.Dither.FLOYDSTEINBERG), frames))
-    seq = [q[i] for i in giffy.wiggle_order(len(q))]
-    seq[0].save(out, save_all=True, append_images=seq[1:], duration=100, loop=0)
-
-
-def mse(a, b):
-    return sum(ImageStat.Stat(ImageChops.difference(a, b)).sum2) / (a.width * a.height * 3)
+        save(list(ex.map(lambda f: f.quantize(palette=pal, dither=Image.Dither.FLOYDSTEINBERG), frames)), out)
 
 
 def psnr_and_blurred_psnr(gif, refs):
-    p, pb = [], []
+    def mse(a, b):
+        return sum(ImageStat.Stat(ImageChops.difference(a, b)).sum2) / (a.width * a.height * 3)
+
+    blur, plain, blurred = ImageFilter.GaussianBlur(1), [], []
     with Image.open(gif) as im:
         for i, ref in enumerate(refs):
             im.seek(i)
             f = im.convert("RGB")
-            p.append(mse(f, ref))
-            pb.append(mse(f.filter(ImageFilter.GaussianBlur(1)), ref.filter(ImageFilter.GaussianBlur(1))))
-    db = lambda m: 10 * math.log10(255 ** 2 / statistics.mean(m))
-    return db(p), db(pb)
+            plain.append(mse(f, ref))
+            blurred.append(mse(f.filter(blur), ref.filter(blur)))
+    return [10 * math.log10(255 ** 2 / max(statistics.mean(m), 1e-9)) for m in (plain, blurred)]
 
 
-def timed(fn):
-    ts = []
-    for _ in range(RUNS):
-        t = time.perf_counter()
-        fn()
-        ts.append(time.perf_counter() - t)
-    return statistics.median(ts)
-
-
-def run(name, paths):
-    full = [ImageOps.exif_transpose(Image.open(p)).convert("RGB") for p in paths]
-    print(f"\n{name}: {len(paths)} x {full[0].width}x{full[0].height}")
-    print(f"{'size':>6} {'encoder':13} {'ms':>6} {'MB':>6} {'PSNR':>6} {'blur':>6}")
+def run(name, paths, threads):
     for width in WIDTHS:
-        refs = full if not width else [f.resize((width, round(f.height * width / f.width)), Image.Resampling.LANCZOS) for f in full]
-        label = "full" if not width else str(width)
-        rows = {}
-        for enc, fn in [("tuned Pillow", lambda o: tuned_pillow(paths, o, width)),
-                        ("giffy", lambda o: giffy.make_gif(paths, o, width, align=None, even=False)),
-                        ("giffy aligned", lambda o: giffy.make_gif(paths, o, width))]:
-            out = OUT / f"{name}-{label}-{enc.replace(' ', '-').lower()}.gif"
-            t = timed(lambda: fn(out))
-            rows[enc] = t
-            q, qb = psnr_and_blurred_psnr(out, refs) if enc != "giffy aligned" else (float("nan"),) * 2
-            print(f"{label:>6} {enc:13} {t * 1000:6.0f} {out.stat().st_size / 1e6:6.2f} {q:6.2f} {qb:6.2f}")
-        print(f"{'':>6} {'speed-up':13} {rows['tuned Pillow'] / rows['giffy']:5.1f}x unaligned, "
-              f"{rows['tuned Pillow'] / rows['giffy aligned']:.1f}x aligned")
+        refs = [ImageOps.exif_transpose(Image.open(p)).convert("RGB") for p in paths]
+        if width:
+            refs = [f.resize((width, round(f.height * width / f.width)), Image.Resampling.LANCZOS) for f in refs]
+        for encoder, make in [
+                ("plain Pillow", plain_pillow), ("tuned Pillow", tuned_pillow),
+                ("giffy, loop", lambda p, o, w, t: giffy.make_gif(p, o, w, mode="loop", threads=t)),
+                ("giffy, shimmy", lambda p, o, w, t: giffy.make_gif(p, o, w, threads=t))]:
+            out, times = OUT / f"{name}-{width or 'full'}-{encoder.replace(', ', '-').replace(' ', '-')}.gif", []
+            for _ in range(RUNS):
+                t = time.perf_counter()
+                make(paths, out, width, threads)
+                times.append((time.perf_counter() - t) * 1000)
+            # shimmy mode crops and evens, so there's nothing to compare it with
+            quality = " | " if encoder == "giffy, shimmy" else " | ".join(f"{v:.1f}" for v in psnr_and_blurred_psnr(out, refs))
+            print(f"| {name} | {width or 'full'} | {encoder} | {statistics.median(times):.0f} | {out.stat().st_size / 1e6:.2f} | {quality} |", flush=True)
 
 
 if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("shots", nargs="*", type=Path)
+    ap.add_argument("--threads", type=int)
+    a = ap.parse_args()
     OUT.mkdir(exist_ok=True)
-    run("synthetic", synthetic())
-    for d in sys.argv[1:]:
-        run(Path(d).name, sorted(p for p in Path(d).iterdir() if p.suffix.lower() in (".jpg", ".jpeg", ".png")))
+    print("| Shot | Size | Encoder | ms | MB | PSNR | Blurred PSNR |\n|---|---|---|---|---|---|---|")
+    for d in a.shots or [None]:
+        run(d.name if d else "synthetic", sorted(p for p in d.iterdir() if p.suffix.lower() in (".jpg", ".jpeg", ".png")) if d else synthetic(), a.threads)

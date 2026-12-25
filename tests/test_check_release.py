@@ -11,6 +11,7 @@ check_release = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(check_release)
 
 INSTALL = 'uv add "giffy @ git+https://github.com/chrxsluu/giffy@{}"\n'
+WHEELS = "pip install --find-links https://github.com/chrxsluu/giffy/releases/expanded_assets/{} giffy\n"
 CHANGELOG = """# Changelog
 
 ## [Unreleased]
@@ -28,9 +29,11 @@ CHANGELOG = """# Changelog
 """
 
 
-def release(version="0.2.0", lock="0.2.0", readme=INSTALL.format("v0.2.0"), changelog=CHANGELOG, tags=("v0.1.0", "v0.1.1")):
+def release(version="0.2.0", lock="0.2.0", cargo=None, cargo_lock=None, readme=INSTALL.format("v0.2.0"), changelog=CHANGELOG, tags=("v0.1.0", "v0.1.1")):
     return check_release.check(f'[project]\nname = "giffy"\nversion = "{version}"\n',
-                               f'[[package]]\nname = "giffy"\nversion = "{lock}"\n', readme, changelog, tags)
+                               f'[[package]]\nname = "giffy"\nversion = "{lock}"\n',
+                               f'[package]\nname = "giffy"\nversion = "{cargo or version}"\n',
+                               f'[[package]]\nname = "giffy"\nversion = "{cargo_lock or version}"\n', readme, changelog, tags)
 
 
 def test_a_proper_release_gives_its_tag_and_notes():
@@ -45,12 +48,13 @@ def test_links_at_the_end_are_not_part_of_the_oldest_notes():
 def test_versions_compare_as_numbers():
     tags = ("v0.2.0", "v0.9.0")
     changelog = CHANGELOG.replace("[0.2.0]", "[0.10.0]")
-    assert release("0.10.0", "0.10.0", INSTALL.format("v0.10.0"), changelog, tags)[0] == "v0.10.0"
+    assert release("0.10.0", "0.10.0", readme=INSTALL.format("v0.10.0"), changelog=changelog, tags=tags)[0] == "v0.10.0"
 
 
 @pytest.mark.parametrize("change", [
     dict(readme=INSTALL.format("v0.2.0") + "Install (git+https://github.com/chrxsluu/giffy@v0.2.0), as in giffy@v0.2.0.\n"),
     dict(readme=INSTALL.format("v0.2.0") + "Or git+https://github.com/chrxsluu/giffy@v0.2.0.\n"),
+    dict(readme=INSTALL.format("v0.2.0") + WHEELS.format("v0.2.0")),
     dict(readme=INSTALL.replace("giffy@", "giffy.git@").format("v0.2.0")),
     dict(tags=("v0.1.1", "12.0.0", "x9.0.0", "nightly")),
 ])
@@ -65,6 +69,9 @@ def test_harmless_differences_are_accepted(change):
     (dict(version="0.2.0rc1"), "x.y.z"),
     (dict(version="0.2.\u0661"), "x.y.z"),
     (dict(lock="0.1.1"), "uv lock"),
+    (dict(cargo="0.1.1"), "Cargo.toml"),
+    (dict(cargo_lock="0.1.1"), "Cargo.lock"),
+    (dict(readme=INSTALL.format("v0.2.0") + WHEELS.format("v0.1.1")), "README"),
     (dict(readme=INSTALL.format("v0.2.0") + INSTALL.format("v0.1.1")), "README"),
     (dict(readme=INSTALL.format("v0.2.0") + INSTALL.format("main")), "README"),
     (dict(readme=INSTALL.format("v0.2.0") + INSTALL.format("v0.2.0rc1")), "README"),

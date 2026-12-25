@@ -19,33 +19,18 @@ impl Pal {
         if bytes.is_empty() || bytes.len() > 768 || !bytes.len().is_multiple_of(3) {
             return None;
         }
-        let mut p = Pal { n: bytes.len() / 3, r: [0; 256], g: [0; 256], b: [0; 256], fr: [FAR; 256], fg: [FAR; 256], fb: [FAR; 256] };
+        let mut p =
+            Pal { n: bytes.len() / 3, r: [0; 256], g: [0; 256], b: [0; 256], fr: [FAR; 256], fg: [FAR; 256], fb: [FAR; 256] };
         for (i, c) in bytes.as_chunks::<3>().0.iter().enumerate() {
             [p.r[i], p.g[i], p.b[i]] = c.map(i32::from);
             [p.fr[i], p.fg[i], p.fb[i]] = c.map(f32::from);
         }
         Some(p)
     }
-
-    pub fn len(&self) -> usize {
-        self.n
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.n == 0
-    }
 }
 
-/// Clang fuses `a*a + b*b + c*c` this way where the CPU has FMA; k-means ties depend on it.
-macro_rules! sum_sq {
-    ($a:expr, $b:expr, $c:expr) => {{
-        let (a, b, c) = ($a, $b, $c);
-        if cfg!(any(target_arch = "aarch64", target_feature = "fma")) {
-            c.mul_add(c, a.mul_add(a, b * b))
-        } else {
-            a * a + b * b + c * c
-        }
-    }};
+fn sum_of_squares<T: Copy + std::ops::Mul<Output = T> + std::ops::Add<Output = T>>(a: T, b: T, c: T) -> T {
+    a * a + b * b + c * c
 }
 
 /// Unused palette slots hold this, so far away that they never win.
@@ -53,7 +38,7 @@ const FAR: f32 = 1e9;
 
 #[inline(always)]
 fn nearest_f(fr: &[f32; 256], fg: &[f32; 256], fb: &[f32; 256], r: f32, g: f32, b: f32) -> usize {
-    let d: [f32; 256] = std::array::from_fn(|i| sum_sq!(fr[i] - r, fg[i] - g, fb[i] - b));
+    let d: [f32; 256] = std::array::from_fn(|i| sum_of_squares(fr[i] - r, fg[i] - g, fb[i] - b));
     let mut m = [f32::MAX; 8];
     for l in d.as_chunks::<8>().0 {
         for j in 0..8 {
@@ -132,7 +117,8 @@ fn exact_palette(frames: &[Frame], k: usize) -> Option<Vec<[u8; 3]>> {
             }
         }
     }
-    let mut cols: Vec<[u8; 3]> = cs.key.iter().filter(|&&k| k != 0).map(|k| std::array::from_fn(|c| ((k - 1) >> (8 * c)) as u8)).collect();
+    let mut cols: Vec<[u8; 3]> =
+        cs.key.iter().filter(|&&k| k != 0).map(|k| std::array::from_fn(|c| ((k - 1) >> (8 * c)) as u8)).collect();
     cols.sort_unstable();
     Some(cols)
 }
@@ -158,7 +144,7 @@ fn vol(m: &[Moments], x: &WuBox) -> Moments {
 }
 
 fn tightness(v: &Moments) -> f64 {
-    sum_sq!(v[1] as f64, v[2] as f64, v[3] as f64) / v[0] as f64
+    sum_of_squares(v[1] as f64, v[2] as f64, v[3] as f64) / v[0] as f64
 }
 
 fn sse(v: &Moments) -> f64 {
@@ -198,25 +184,31 @@ fn wu_cut(m: &[Moments], x: &mut WuBox) -> Option<WuBox> {
 fn sample_histogram(frames: &[Frame]) -> Vec<Moments> {
     let pixels: usize = frames.iter().map(|f| f.w * f.h).sum();
     let step = (pixels / SAMPLE_PIXELS).max(1);
-    let hists: Vec<Vec<Moments>> = frames.par_iter().map(|f| {
-        let mut hist = vec![[0i64; 5]; 32 * 32 * 32];
-        let (mut scratch, mut row) = (Scratch::default(), vec![0; f.w]);
-        for y in (step / 2..f.h).step_by(step) {
-            f.row(y, &mut scratch, &mut row);
-            for &p in &row {
-                let [r, g, b] = [p & 255, p >> 8 & 255, p >> 16].map(i64::from);
-                let c = &mut hist[((r as usize >> 3) << 10) | ((g as usize >> 3) << 5) | (b as usize >> 3)];
-                for (s, v) in c.iter_mut().zip([1, r, g, b, r * r + g * g + b * b]) {
-                    *s += v;
+    let hists: Vec<Vec<Moments>> = frames
+        .par_iter()
+        .map(|f| {
+            let mut hist = vec![[0i64; 5]; 32 * 32 * 32];
+            let (mut scratch, mut row) = (Scratch::default(), vec![0; f.w]);
+            for y in (step / 2..f.h).step_by(step) {
+                f.row(y, &mut scratch, &mut row);
+                for &p in &row {
+                    let [r, g, b] = [p & 255, p >> 8 & 255, p >> 16].map(i64::from);
+                    let c = &mut hist[((r as usize >> 3) << 10) | ((g as usize >> 3) << 5) | (b as usize >> 3)];
+                    for (s, v) in c.iter_mut().zip([1, r, g, b, r * r + g * g + b * b]) {
+                        *s += v;
+                    }
                 }
             }
-        }
-        hist
-    }).collect();
-    hists.into_iter().reduce(|mut a, b| {
-        a.as_flattened_mut().iter_mut().zip(b.as_flattened()).for_each(|(a, b)| *a += b);
-        a
-    }).unwrap_or_default()
+            hist
+        })
+        .collect();
+    hists
+        .into_iter()
+        .reduce(|mut a, b| {
+            a.as_flattened_mut().iter_mut().zip(b.as_flattened()).for_each(|(a, b)| *a += b);
+            a
+        })
+        .unwrap_or_default()
 }
 
 fn accumulate(hist: &[Moments]) -> Vec<Moments> {
@@ -266,8 +258,7 @@ fn fitted_palette(frames: &[Frame], k: usize) -> Vec<[u8; 3]> {
     let boxes = split_worst_boxes(&m, k);
     let mean = |v: &Moments, c: usize| (v[c] as f64 / v[0] as f64) as f32;
     let vols: Vec<Moments> = boxes.iter().map(|b| vol(&m, b)).collect();
-    let mut cols: [[f32; 256]; 3] =
-        std::array::from_fn(|c| std::array::from_fn(|i| vols.get(i).map_or(FAR, |v| mean(v, c + 1))));
+    let mut cols: [[f32; 256]; 3] = std::array::from_fn(|c| std::array::from_fn(|i| vols.get(i).map_or(FAR, |v| mean(v, c + 1))));
     bins.retain(|b| b[0] != 0);
     let means: Vec<[f32; 3]> = bins.iter().map(|b| [1, 2, 3].map(|c| mean(b, c))).collect();
     for _ in 0..KMEANS_PASSES {
@@ -281,10 +272,15 @@ fn fitted_palette(frames: &[Frame], k: usize) -> Vec<[u8; 3]> {
             }
             sums
         };
-        let sums = bins.par_chunks(512).zip(means.par_chunks(512)).map(|(b, m)| near(b, m)).reduce_with(|mut a, b| {
-            a.as_flattened_mut().iter_mut().zip(b.as_flattened()).for_each(|(a, b)| *a += b);
-            a
-        }).unwrap_or_default();
+        let sums = bins
+            .par_chunks(512)
+            .zip(means.par_chunks(512))
+            .map(|(b, m)| near(b, m))
+            .reduce_with(|mut a, b| {
+                a.as_flattened_mut().iter_mut().zip(b.as_flattened()).for_each(|(a, b)| *a += b);
+                a
+            })
+            .unwrap_or_default();
         for (i, s) in sums.iter().enumerate().filter(|(_, s)| s[0] > 0) {
             for c in 0..3 {
                 cols[c][i] = (s[c + 1] as f64 / s[0] as f64) as f32;
@@ -472,7 +468,6 @@ impl Lzw {
         self.b.emit(self.clear + 1, self.size + wider as u32);
         self.b.finish()
     }
-
 }
 
 /// A whole frame whose colours are all in the palette.
@@ -573,4 +568,67 @@ pub fn match_patch(a: &[u8], b: &[u8], w: usize, h: usize, s: &Search) -> Match 
         }
     }
     Match { dx: s.dx0 - rx as i64 + bx as i64, dy: s.dy0 - ry as i64 + by as i64, best, second, edge }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const W: usize = 320;
+    const H: usize = 240;
+
+    /// Smooth random blobs, so nearby offsets score alike and far ones don't.
+    fn texture() -> Vec<u8> {
+        let mut seed = 7u32;
+        let mut random = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as f64
+        };
+        let grid: Vec<f64> = (0..41 * 31).map(|_| random()).collect();
+        let at = |x: usize, y: usize| {
+            let (gx, gy, fx, fy) = (x / 8, y / 8, (x % 8) as f64 / 8.0, (y % 8) as f64 / 8.0);
+            let g = |dx: usize, dy: usize| grid[(gy + dy) * 41 + gx + dx];
+            (g(0, 0) * (1.0 - fx) + g(1, 0) * fx) * (1.0 - fy) + (g(0, 1) * (1.0 - fx) + g(1, 1) * fx) * fy
+        };
+        (0..W * H).map(|i| at(i % W, i / W) as u8).collect()
+    }
+
+    fn shifted(im: &[u8], dx: i64, dy: i64) -> Vec<u8> {
+        (0..(W * H) as i64)
+            .map(|i| {
+                let (x, y) = (i % W as i64 - dx, i / W as i64 - dy);
+                if (0..W as i64).contains(&x) && (0..H as i64).contains(&y) { im[(y * W as i64 + x) as usize] } else { 128 }
+            })
+            .collect()
+    }
+
+    fn search(x: usize, rx: usize, ry: usize) -> Search {
+        Search { x, y: 80, size: 32, dx0: 0, dy0: 0, rx, ry }
+    }
+
+    #[test]
+    fn match_finds_a_shift_through_a_change_of_brightness_and_contrast() {
+        let a = texture();
+        let b: Vec<u8> = shifted(&a, 17, -3).iter().map(|&v| (v as f64 * 0.7 + 30.0) as u8).collect();
+        let m = match_patch(&a, &b, W, H, &search(100, 40, 8));
+        assert_eq!((m.dx, m.dy, m.edge), (17, -3, false));
+        assert!(m.best > 0.98 && m.second < m.best - 0.1);
+    }
+
+    #[test]
+    fn match_reports_a_rival_spot_on_a_repeating_pattern() {
+        let stripes: Vec<u8> = (0..W * H).map(|i| (i % W / 6 % 2 * 255) as u8).collect();
+        assert!(match_patch(&stripes, &stripes, W, H, &search(100, 40, 8)).second > 0.9);
+    }
+
+    #[test]
+    fn match_flags_a_best_spot_at_the_frame_edge() {
+        let a = texture();
+        assert!(match_patch(&a, &shifted(&a, -6, 0), W, H, &search(0, 10, 2)).edge);
+    }
+
+    #[test]
+    fn match_scores_a_flat_patch_zero() {
+        assert_eq!(match_patch(&[90; W * H], &texture(), W, H, &search(100, 40, 8)).best, 0.0);
+    }
 }
