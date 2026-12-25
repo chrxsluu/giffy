@@ -38,3 +38,5 @@ pub use align::{Alignment, Point, Status};
 pub use error::{Error, Res};
 pub use image::{MAX_PIXELS, Source};
 pub use pipeline::{Align, Mode, Options, Shot, encode_shot, wiggle_order};
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

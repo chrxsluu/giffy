@@ -91,6 +91,17 @@ again = encode_shot(paths, width=320, align=(0.3, 0.6, 2))       # re-align on a
 
 `make_gif(paths, out, width, delay_ms)` is a drop-in for shimmy's earlier `shimmy_spike.wiggle.make_gif`.
 
+### Rust and WebAssembly
+
+```rust
+let photos: Vec<_> = files.into_iter().map(giffy::Source::Bytes).collect(); // each a whole JPEG or PNG file
+let shot = giffy::encode_shot(&photos, &giffy::Options { width: Some(1080), ..Default::default() })?;
+```
+
+`Source::File` takes a path instead, and `Source::Rgb` takes plain pixels. `giffy::VERSION` is the version you built with.
+
+The library also builds for `wasm32-unknown-unknown`, so a web page can make GIFs on the visitor's own device, without uploading the photos. There it runs on one thread, whatever `threads` says, and gives the same bytes as everywhere else. The page needs its own JavaScript bindings, for example with `wasm-bindgen`. Run giffy in a web worker, or the page freezes until the GIF is done.
+
 ## Results
 
 Average time over five shots of four 5 MP photos, from the JPEG files to the finished GIF, on an M2 Pro. giffy also lines the photos up and evens them out in this time, which Pillow can't do.
@@ -128,7 +139,7 @@ Everything happens in Rust, on every core. Photos stay in the form the JPEG stor
 
 ```bash
 uv run pytest      # the package, through Python
-cargo test         # the parts Python can't see
+cargo test         # the parts Python can't see, and photos from memory
 ```
 
 GIFs are read by three independent decoders that must agree: Pillow, ffmpeg (when installed) and a plain-Python reference (`tests/refdec.py`).
@@ -140,7 +151,7 @@ What they cover:
 - **Lighting:** known lens colour differences are removed without changing the overall look.
 - **The same bytes everywhere:** the exact bytes of four GIFs are pinned for every machine, and the NEON and AVX2 code must match the portable version.
 
-GitHub Actions runs all of it on every pull request, on Linux (x86-64 and ARM) and macOS.
+GitHub Actions runs all of it on every pull request, on Linux (x86-64 and ARM) and macOS. It also runs the Rust tests and the `giffy` command as WebAssembly in Node (`tests/wasi.mjs`), and compares those GIFs with the native ones.
 
 ## Layout
 
@@ -155,7 +166,7 @@ src/crowded.rs          the closer search for crowded palettes
 src/cli.rs, main.rs     the giffy command
 src/python.rs           the module behind the Python package
 python/giffy/           the Python package: make_gif, encode, encode_shot
-tests/                  pytest suite and the reference decoder
+tests/                  pytest suite, Rust library tests, the reference decoder
 bench/                  benchmarks (bring your own photo sets)
 docs/                   design, plans and benchmark reports
 tools/check_release.py  what the release button checks before it publishes

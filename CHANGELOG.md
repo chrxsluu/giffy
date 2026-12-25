@@ -12,6 +12,13 @@ Versions are MAJOR.MINOR.PATCH:
 
 While the version starts with 0, a MINOR bump may also break callers. The notes say so when it does.
 
+## [Unreleased]
+
+- feat: giffy runs as WebAssembly, so a web page can make GIFs on the visitor's own device. Without threads there, it runs on the calling thread. The GIFs are byte-for-byte the same.
+- feat: Rust callers can pass a photo as the bytes of its file, with `Source::Bytes`. Code that matches on every kind of `Source` needs a new arm.
+- feat: `giffy::VERSION` says which version a Rust program was built with.
+- chore: every pull request builds giffy for the browser, and runs it as WebAssembly to compare its GIFs with the native ones.
+
 ## [0.2.0] - 2026-12-25
 
 - feat: giffy is now written in Rust. Existing calls keep working. The GIFs' bytes change, but they look the same.

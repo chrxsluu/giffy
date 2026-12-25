@@ -56,7 +56,7 @@ pub struct Options {
     pub dither: bool,
     /// How much further (RGB distance) than the nearest colour a pixel's may be, for a smaller file.
     pub lossy: f32,
-    /// None = one per core.
+    /// None = one per core. WebAssembly without threads always uses one.
     pub threads: Option<usize>,
     pub align: Align,
     /// Even out brightness and colour between the photos; None = when aligning.
@@ -333,14 +333,19 @@ pub fn encode_shot(photos: &[Source], o: &Options) -> Res<Shot> {
     let even = o.even.unwrap_or(!matches!(align, Align::Off));
     let sources: Vec<&Source> = used.iter().map(|&i| &photos[i]).collect();
     let order = order.iter().map(|&i| place(i)).collect::<Result<Vec<_>, _>>()?;
+    let make = || {
+        let p = prepare(&sources, o.width, &align, even)?;
+        Ok(Shot { gif: write(&p, &order, delay as u16, o)?, alignment: p.alignment })
+    };
+    // a pool can't start there, but rayon runs on the calling thread when it has none
+    if cfg!(all(target_family = "wasm", not(target_feature = "atomics"))) {
+        return make();
+    }
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(o.threads.unwrap_or(0).min(MAX_THREADS))
         .build()
         .map_err(|e| e.to_string())?;
-    pool.install(|| {
-        let p = prepare(&sources, o.width, &align, even)?;
-        Ok(Shot { gif: write(&p, &order, delay as u16, o)?, alignment: p.alignment })
-    })
+    pool.install(make)
 }
 
 fn write(shot: &Prepared, order: &[usize], delay: u16, o: &Options) -> Res<Vec<u8>> {

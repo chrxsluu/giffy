@@ -3,6 +3,7 @@ use crate::frame::Planes;
 use crate::jpeg::{self, Jpeg, Plane};
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer, images as fir};
 use libjpeg_turbo_rs::{PixelFormat, ScalingFactor, decode::pipeline::Decoder};
+use std::borrow::Cow;
 use std::path::PathBuf;
 
 pub const MAX_PIXELS: usize = 50_000_000;
@@ -198,19 +199,21 @@ impl Image<3> {
 pub enum Source {
     /// A JPEG or PNG file.
     File(PathBuf),
+    /// The contents of a JPEG or PNG file.
+    Bytes(Vec<u8>),
     /// Packed RGB pixels, with the EXIF orientation they still need (1 = upright).
     Rgb { w: usize, h: usize, data: Vec<u8>, orientation: u8 },
 }
 
-enum Stored {
+enum Stored<'a> {
     /// With its parsed form, except for the kinds only the library reads, such as progressive ones.
-    Jpeg(Vec<u8>, Option<Box<Jpeg>>),
+    Jpeg(Cow<'a, [u8]>, Option<Box<Jpeg>>),
     Rgb(Planes),
 }
 
 /// A photo, with its size as shown (after EXIF rotation).
-pub struct Photo {
-    stored: Stored,
+pub struct Photo<'a> {
+    stored: Stored<'a>,
     pub orientation: u8,
     pub w: usize,
     pub h: usize,
@@ -236,10 +239,14 @@ fn orientation(tiff: &[u8]) -> Option<u8> {
     number(tag + 8, 2)?.try_into().ok()
 }
 
-impl Photo {
-    pub fn open(source: &Source) -> Res<Photo> {
-        let path = match source {
-            Source::File(path) => path,
+impl<'a> Photo<'a> {
+    pub fn open(source: &'a Source) -> Res<Photo<'a>> {
+        let (bytes, name) = match source {
+            Source::File(path) => {
+                let bytes = std::fs::read(path).map_err(|e| Error::Io(path.clone(), e))?;
+                (Cow::Owned(bytes), format!("{}: ", path.display()))
+            }
+            Source::Bytes(bytes) => (Cow::Borrowed(&bytes[..]), String::new()),
             Source::Rgb { w, h, data, orientation } => {
                 check_size(*w, *h)?;
                 if data.len() != w * h * 3 {
@@ -248,8 +255,7 @@ impl Photo {
                 return Ok(Photo::new(Stored::Rgb(Planes::from_rgb(*w, *h, data)), *orientation, *w, *h));
             }
         };
-        let bytes = std::fs::read(path).map_err(|e| Error::Io(path.clone(), e))?;
-        let bad = |e: &dyn std::fmt::Display| Error::Photo(format!("{}: {e}", path.display()));
+        let bad = |e: &dyn std::fmt::Display| Error::Photo(format!("{name}{e}"));
         if bytes.starts_with(b"\x89PNG") {
             let mut d = png::Decoder::new(std::io::Cursor::new(&bytes));
             d.set_transformations(png::Transformations::normalize_to_color8());
@@ -276,7 +282,7 @@ impl Photo {
         Ok(Photo::new(Stored::Jpeg(bytes, parsed), turned, w, h))
     }
 
-    fn new(stored: Stored, orientation: u8, w: usize, h: usize) -> Photo {
+    fn new(stored: Stored<'a>, orientation: u8, w: usize, h: usize) -> Photo<'a> {
         let (w, h) = if (5..=8).contains(&orientation) { (h, w) } else { (w, h) };
         Photo { stored, orientation, w, h }
     }
