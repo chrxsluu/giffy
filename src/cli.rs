@@ -65,7 +65,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, lexopt::Er
             Long("no-even") => o.even = Some(false),
             Long("threads") => o.threads = Some(p.value()?.parse()?),
             Short('h') | Long("help") => return Ok(Command::Print(HELP.into())),
-            Short('V') | Long("version") => return Ok(Command::Print(concat!("giffy ", env!("CARGO_PKG_VERSION")).into())),
+            Short('V') | Long("version") => return Ok(Command::Print(format!("giffy {}", crate::VERSION))),
             _ => return Err(arg.unexpected()),
         }
     }
@@ -102,5 +102,16 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> u8 {
             eprintln!("giffy: {e}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_option_prints_the_library_version() {
+        let Ok(Command::Print(text)) = parse(["--version".into()]) else { panic!("--version must print") };
+        assert_eq!(text, format!("giffy {}", crate::VERSION));
     }
 }

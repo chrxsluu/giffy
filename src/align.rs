@@ -27,7 +27,7 @@ pub fn round(v: f64) -> i64 {
 }
 
 pub fn scaled_height(w: usize, h: usize, to: usize) -> usize {
-    round((h * to) as f64 / w as f64).max(1) as usize
+    (h as f64 * to as f64 / w as f64).round_ties_even().max(1.0) as usize
 }
 
 /// How a shot was lined up. Fractions are of the frames' width and height.
@@ -331,4 +331,15 @@ fn median(v: &mut [f64]) -> f64 {
     let even = v.len().is_multiple_of(2);
     let (below, &mut middle, _) = v.select_nth_unstable_by(mid, f64::total_cmp);
     if even { (below.iter().fold(f64::MIN, |a, &b| a.max(b)) + middle) / 2.0 } else { middle }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_very_tall_photo_keeps_its_shape_on_32_bits() {
+        assert_eq!(scaled_height(500, 100_000, 42_950), 8_590_000);
+        assert_eq!(scaled_height(1, 50_000_000, 65_535), usize::try_from(3_276_750_000_000u64).unwrap_or(usize::MAX));
+    }
 }

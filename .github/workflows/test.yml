@@ -22,6 +22,36 @@ jobs:
       - run: cargo clippy --locked --all-targets --features python -- -D warnings
       - run: cargo test --locked --release
 
+  wasm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CARGO_TARGET_WASM32_WASIP1_RUNNER: node --no-warnings ${{ github.workspace }}/tests/wasi.mjs
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown,wasm32-wasip1 && rustup default stable
+      - run: cargo build --locked --lib --release --target wasm32-unknown-unknown
+      - run: cargo test --locked --release --target wasm32-wasip1
+      - run: cargo build --locked --release
+      - run: cargo build --locked --release --bin giffy --target wasm32-wasip1
+      - run: pip install pillow
+      - name: WebAssembly makes the same GIFs as the native command
+        run: |
+          mkdir shot
+          PYTHONPATH=tests python -c "from pathlib import Path; from scenes import parallax, save_all; save_all(Path('shot'), parallax(4, 8, 3))"
+          for mode in normal loop shimmy; do
+            for width in "" "--width 320"; do
+              target/release/giffy shot/native.gif shot/lens?.jpg --mode $mode $width
+              $CARGO_TARGET_WASM32_WASIP1_RUNNER target/wasm32-wasip1/release/giffy.wasm "$PWD/shot/wasm.gif" "$PWD"/shot/lens?.jpg --mode $mode $width
+              cmp shot/native.gif shot/wasm.gif
+            done
+          done
+
   test:
     strategy:
       fail-fast: false
