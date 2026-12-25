@@ -293,6 +293,10 @@ fn strips(frames: &[Frame], colours: &[[u8; 3]], o: &Options, min: u32, search: 
     Ok(strips.par_chunks(count).map(|f| core::join(f, min)).collect())
 }
 
+fn is_unsupported(e: &dyn std::error::Error) -> bool {
+    e.source().and_then(|e| e.downcast_ref::<std::io::Error>()).is_some_and(|e| e.kind() == std::io::ErrorKind::Unsupported)
+}
+
 /// The GIF of a shot, and how it was lined up.
 pub fn encode_shot(photos: &[Source], o: &Options) -> Res<Shot> {
     let n = photos.len();
@@ -337,15 +341,12 @@ pub fn encode_shot(photos: &[Source], o: &Options) -> Res<Shot> {
         let p = prepare(&sources, o.width, &align, even)?;
         Ok(Shot { gif: write(&p, &order, delay as u16, o)?, alignment: p.alignment })
     };
-    // a pool can't start there, but rayon runs on the calling thread when it has none
-    if cfg!(all(target_family = "wasm", not(target_feature = "atomics"))) {
-        return make();
+    match rayon::ThreadPoolBuilder::new().num_threads(o.threads.unwrap_or(0).min(MAX_THREADS)).build() {
+        Ok(pool) => pool.install(make),
+        // on WebAssembly without threads; rayon runs on the calling thread there when it has no pool
+        Err(e) if is_unsupported(&e) => make(),
+        Err(e) => Err(e.to_string().into()),
     }
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(o.threads.unwrap_or(0).min(MAX_THREADS))
-        .build()
-        .map_err(|e| e.to_string())?;
-    pool.install(make)
 }
 
 fn write(shot: &Prepared, order: &[usize], delay: u16, o: &Options) -> Res<Vec<u8>> {
