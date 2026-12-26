@@ -6,6 +6,8 @@ Fast, full-quality GIFs from a handful of photos, made for [shimmy](https://gith
 
 giffy is written in Rust. Use it from Python, from the command line, or as a Rust library. On an M2 Pro it makes a 1080 px wiggle GIF from four 5 MP photos in about 27 ms, where plain Pillow takes about 900 ms (see [Results](#results)).
 
+To try it without installing anything, open [inagiffy.app](https://inagiffy.app), a free GIF maker that runs giffy in your browser. Your photos stay on your device.
+
 ## Modes
 
 | Mode | Plays | Lined up and evened out |

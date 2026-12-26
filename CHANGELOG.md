@@ -12,6 +12,10 @@ Versions are MAJOR.MINOR.PATCH:
 
 While the version starts with 0, a MINOR bump may also break callers. The notes say so when it does.
 
+## [Unreleased]
+
+- docs: the README links to inagiffy.app, where you can try giffy in the browser.
+
 ## [0.3.0] - 2026-12-25
 
 - feat: giffy runs as WebAssembly, so a web page can make GIFs on the visitor's own device. Without threads there, it runs on the calling thread. The GIFs are byte-for-byte the same.
